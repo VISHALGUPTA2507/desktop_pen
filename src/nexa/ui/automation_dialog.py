@@ -29,6 +29,7 @@ _ACTION_TITLES: dict[str, str] = {
     "move_file": "Move File",
     "rename_file": "Rename File",
     "copy_file": "Copy File",
+    "export_chat": "Export Conversation Transcript",
     "download_file": "Download File from HTTPS URL",
     "submit_web_form": "Submit Web Form",
     "forget_memory": "Forget Personal Memory",
@@ -130,6 +131,11 @@ class AutomationConfirmationDialog(QDialog):
     @staticmethod
     def _format_target(request: ActionRequest) -> str:
         """Render clean human-readable target and parameters for confirmation."""
+        if request.action_name == "export_chat":
+            dest_path = html.escape(str(request.params.get("path") or request.target))
+            fmt = html.escape(str(request.params.get("format") or "md").upper())
+            conv_id = html.escape(str(request.params.get("conversation_id") or "current"))
+            return f"File: {dest_path} | Format: {fmt} | Conversation: #{conv_id}"
         if request.action_name == "download_file":
             raw_url = str(request.params.get("url", request.target))
             url = html.escape(raw_url)

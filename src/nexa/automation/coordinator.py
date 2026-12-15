@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import logging
+import operator
 import threading
 import time
 from collections import deque
@@ -13,7 +15,7 @@ from typing import TYPE_CHECKING
 from nexa.ai.manager import ProviderManager
 from nexa.automation.app_control import WindowsAppController
 from nexa.automation.browser_service import SafeBrowserService
-from nexa.automation.file_service import SafeFileService
+from nexa.automation.file_service import SafeFileService, format_conversation_export
 from nexa.automation.input_control import WindowsInputController, default_send_virtual_key
 from nexa.automation.models import (
     ActionRequest,
@@ -36,9 +38,10 @@ from nexa.core.exceptions import (
     PermissionDeniedError,
     ValidationError,
 )
+from nexa.security.owner_auth import OwnerAuthManager, is_protected_path, is_protected_query
 from nexa.security.permissions import PermissionGate
 from nexa.security.validators import sanitize_audit_text, validate_approved_input_app
-from nexa.storage.repositories import AuditLogRepository
+from nexa.storage.repositories import AuditLogRepository, ConversationRepository
 
 if TYPE_CHECKING:
     from nexa.memory.service import MemoryService
@@ -86,6 +89,7 @@ class _CombinedCancelEvent(threading.Event):
 STAGE3_SUPPORTED_ACTIONS: frozenset[str] = frozenset(
     {
         "open_app",
+        "discover_apps",
         "list_running_apps",
         "switch_app",
         "close_app",
@@ -93,11 +97,63 @@ STAGE3_SUPPORTED_ACTIONS: frozenset[str] = frozenset(
         "get_battery_status",
         "get_disk_space",
         "get_wifi_status",
+        "get_internet_status",
+        "get_os_info",
         "set_volume",
         "take_screenshot",
         "lock_computer",
     }
 )
+
+
+def safe_eval_arithmetic(expression: str) -> tuple[str, float]:
+    """Validate and evaluate a strict arithmetic expression (+, -, *, /) via AST."""
+    if not isinstance(expression, str):
+        raise ActionValidationError("Arithmetic expression must be text.")
+    clean = " ".join(expression.strip().split())
+    if not clean or len(clean) > 80:
+        raise ActionValidationError("Arithmetic expression must be between 1 and 80 characters.")
+    allowed_chars = set("0123456789.+-*/() ")
+    if any(ch not in allowed_chars for ch in clean):
+        raise ActionValidationError(
+            "Calculator supports numbers and +, -, *, /, ( ) operators only."
+        )
+    try:
+        node = ast.parse(clean, mode="eval").body
+    except SyntaxError as exc:
+        raise ActionValidationError("Invalid arithmetic expression syntax.") from exc
+
+    bin_ops = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+    }
+    un_ops = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+    def _eval(cur: ast.AST, depth: int) -> float:
+        if depth > 12:
+            raise ActionValidationError("Arithmetic expression is too deeply nested.")
+        if (
+            isinstance(cur, ast.Constant)
+            and isinstance(cur.value, (int, float))
+            and not isinstance(cur.value, bool)
+        ):
+            return float(cur.value)
+        if isinstance(cur, ast.UnaryOp) and type(cur.op) in un_ops:
+            return float(un_ops[type(cur.op)](_eval(cur.operand, depth + 1)))
+        if isinstance(cur, ast.BinOp) and type(cur.op) in bin_ops:
+            left = _eval(cur.left, depth + 1)
+            right = _eval(cur.right, depth + 1)
+            if isinstance(cur.op, ast.Div) and right == 0:
+                raise ActionValidationError("Division by zero is undefined.")
+            return float(bin_ops[type(cur.op)](left, right))
+        raise ActionValidationError("Unsupported operator or symbol in arithmetic expression.")
+
+    value = _eval(node, 0)
+    compact = clean.replace(" ", "")
+    return compact, value
+
 
 STAGE4_FILE_ACTIONS: frozenset[str] = frozenset(
     {
@@ -105,10 +161,12 @@ STAGE4_FILE_ACTIONS: frozenset[str] = frozenset(
         "search_files",
         "get_file_info",
         "read_document",
+        "summarize_document",
         "create_folder",
         "copy_file",
         "move_file",
         "rename_file",
+        "export_chat",
     }
 )
 
@@ -157,6 +215,7 @@ STAGE6_KEYBOARD_ACTIONS: frozenset[str] = frozenset(
         "read_notepad",
         "append_notepad",
         "clear_notepad",
+        "calculate_in_calculator",
     }
 )
 
@@ -192,16 +251,23 @@ class AutomationCoordinator:
         memory_service: MemoryService | None = None,
         task_service: TaskService | None = None,
         reminder_service: ReminderService | None = None,
+        conversation_repository: ConversationRepository | None = None,
+        owner_auth: OwnerAuthManager | None = None,
     ) -> None:
         self._config = automation_config
+        self._ai_config = ai_config
         self._gate = permission_gate
         self._audit = audit_repository
+        self._conversations = conversation_repository
+        self._owner_auth = owner_auth
         self._apps = app_controller or WindowsAppController(automation_config.allowed_apps)
         self._system = system_service or WindowsSystemService(automation_config.screenshots_dir)
         self._files = file_service or SafeFileService(
             automation_config.approved_roots,
             max_search_results=automation_config.max_search_results,
             max_document_chars=automation_config.max_document_chars,
+            provider_manager=provider_manager,
+            ai_config=ai_config,
         )
         self._browser = browser_service or SafeBrowserService(
             automation_config.approved_roots,
@@ -248,6 +314,42 @@ class AutomationCoordinator:
     def input_controller(self) -> WindowsInputController:
         """Return the configured WindowsInputController."""
         return self._input
+
+    @property
+    def audit_repository(self) -> AuditLogRepository:
+        """Return the configured AuditLogRepository."""
+        return self._audit
+
+    @property
+    def owner_auth(self) -> OwnerAuthManager | None:
+        """Return the configured OwnerAuthManager, if any."""
+        return self._owner_auth
+
+    def record_owner_auth_event(self, *, verified: bool, detail: str) -> None:
+        """Log a sanitized owner authorization decision without recording any passcode."""
+        req = ActionRequest(
+            action_name="owner_authorize",
+            target="protected_data",
+            params={},
+            source="security",
+        )
+        self._safe_audit_log(
+            request=req,
+            tier=ActionTier.CONFIRM,
+            approval_status=ApprovalStatus.CONFIRMED if verified else ApprovalStatus.DENIED,
+            execution_status=ExecutionStatus.SUCCESS if verified else ExecutionStatus.REJECTED,
+            error_details=None if verified else detail,
+        )
+
+    def set_active_model(self, model_name: str) -> None:
+        """Propagate an updated local Ollama model name to browser, file, and note helpers."""
+        if self._ai_config is not None:
+            from dataclasses import replace
+
+            self._ai_config = replace(self._ai_config, model=model_name)
+        self._files.set_active_model(model_name)
+        self._browser.set_active_model(model_name)
+        self._note_composer.set_active_model(model_name)
 
     @property
     def memory_service(self) -> MemoryService | None:
@@ -432,6 +534,39 @@ class AutomationCoordinator:
                 evaluated_tier = ActionTier.CONFIRM
                 approval_status = ApprovalStatus.CONFIRMED
 
+        # 3c. Owner passcode protection for protected files/credentials/memories
+        is_protected_op = self._is_protected_operation(request.action_name, validated_params)
+        if is_protected_op and (self._owner_auth is None or not self._owner_auth.is_authorized()):
+            configured = bool(self._owner_auth is not None and self._owner_auth.is_configured)
+            err = (
+                "Owner authorization is required before accessing protected information."
+                if configured
+                else "Protected information is locked. Set an Owner Passcode in Settings first."
+            )
+            self._safe_audit_log(
+                request=request,
+                tier=ActionTier.CONFIRM,
+                approval_status=ApprovalStatus.DENIED,
+                execution_status=ExecutionStatus.REJECTED,
+                error_details="Owner passcode authorization required.",
+            )
+            return ActionResult(
+                action_id=request.action_id,
+                action_name=request.action_name,
+                tier=ActionTier.CONFIRM,
+                approval_status=ApprovalStatus.DENIED,
+                execution_status=ExecutionStatus.REJECTED,
+                message=err,
+                data={
+                    "owner_auth_required": True,
+                    "auth_configured": configured,
+                    "contains_protected_data": True,
+                },
+                error=err,
+            )
+        if is_protected_op and self._owner_auth is not None:
+            self._owner_auth.touch_session()
+
         # 4. Pre-execution cancellation & duplicate Stage 6 input guard
         if cancel_event is not None and cancel_event.is_set():
             msg = f"Cancelled '{request.action_name}' before execution."
@@ -579,6 +714,10 @@ class AutomationCoordinator:
             with self._completed_input_lock:
                 self._completed_input_ids.append(request.action_id)
 
+        out_data = dict(data)
+        if is_protected_op:
+            out_data["contains_protected_data"] = True
+
         self._safe_audit_log(
             request=request,
             tier=evaluated_tier,
@@ -593,8 +732,33 @@ class AutomationCoordinator:
             approval_status=approval_status,
             execution_status=exec_status,
             message=summary,
-            data=dict(data),
+            data=out_data,
         )
+
+    @staticmethod
+    def _is_protected_operation(action_name: str, params: dict[str, object]) -> bool:
+        """Return True when an approved operation targets protected files, folders, or secrets."""
+        if action_name in {
+            "read_document",
+            "summarize_document",
+            "open_file",
+            "get_file_info",
+            "copy_file",
+            "move_file",
+            "rename_file",
+            "list_directory",
+            "search_files",
+            "export_chat",
+        }:
+            for key in ("path", "source_path", "destination_path", "directory", "query"):
+                val = params.get(key)
+                if isinstance(val, str) and is_protected_path(val):
+                    return True
+        if action_name in {"search_memories", "list_memories"}:
+            query_val = params.get("query")
+            if isinstance(query_val, str) and is_protected_query(query_val):
+                return True
+        return False
 
     def _run_with_timeout(
         self,
@@ -652,7 +816,16 @@ class AutomationCoordinator:
     ) -> dict[str, object]:
         """Dispatch a verified Stage 3 action to app_control or system_service."""
         if action_name == "open_app":
-            return self._apps.open_app(str(params["app_name"]), cancel_event=cancel_event)
+            folder = str(params["path"]) if "path" in params else None
+            return self._apps.open_app(
+                str(params["app_name"]),
+                folder_path=folder,
+                cancel_event=cancel_event,
+            )
+        if action_name == "discover_apps":
+            query = str(params["query"]) if "query" in params else None
+            refresh = bool(params.get("refresh", False))
+            return self._apps.discover_apps(query=query, refresh=refresh)
         if action_name == "list_running_apps":
             return self._apps.list_running_apps()
         if action_name == "switch_app":
@@ -669,6 +842,10 @@ class AutomationCoordinator:
             return self._system.get_disk_space(drive)
         if action_name == "get_wifi_status":
             return self._system.get_wifi_status()
+        if action_name == "get_internet_status":
+            return self._system.get_internet_status()
+        if action_name == "get_os_info":
+            return self._system.get_os_info()
         if action_name == "set_volume":
             return self._system.set_volume(int(params["level"]))  # type: ignore[arg-type]
         if action_name == "take_screenshot":
@@ -695,6 +872,13 @@ class AutomationCoordinator:
             return self._files.get_file_info(str(params["path"]))
         if action_name == "read_document":
             return self._files.read_document(str(params["path"]), cancel_event=cancel_event)
+        if action_name == "summarize_document":
+            focus = str(params["focus"]) if "focus" in params else None
+            return self._files.summarize_document(
+                str(params["path"]),
+                focus=focus,
+                cancel_event=cancel_event,
+            )
         if action_name == "create_folder":
             return self._files.create_folder(str(params["path"]))
         if action_name == "copy_file":
@@ -711,12 +895,30 @@ class AutomationCoordinator:
             )
         if action_name == "rename_file":
             return self._files.rename_file(str(params["path"]), str(params["new_name"]))
+        if action_name == "export_chat":
+            return self._execute_export_chat(params, cancel_event=cancel_event)
         if action_name == "open_website":
             browser = str(params["preferred_browser"]) if "preferred_browser" in params else None
             return self._browser.open_website(str(params["url"]), preferred_browser=browser)
         if action_name == "web_search":
+            import webbrowser
+
             browser = str(params["preferred_browser"]) if "preferred_browser" in params else None
-            return self._browser.web_search(str(params["query"]), preferred_browser=browser)
+            site = str(params["site"]) if "site" in params else None
+            is_online: bool | None = None
+            if (site is not None or browser == "chrome") and (
+                self._browser._browser_opener is webbrowser.open_new_tab
+            ):
+                try:
+                    is_online = bool(self._system.get_internet_status().get("online", True))
+                except Exception:  # noqa: BLE001
+                    is_online = None
+            return self._browser.web_search(
+                str(params["query"]),
+                preferred_browser=browser,
+                site=site,
+                is_online=is_online,
+            )
         if action_name == "read_webpage":
             return self._browser.read_webpage(str(params["url"]), cancel_event=cancel_event)
         if action_name == "summarize_webpage":
@@ -744,14 +946,25 @@ class AutomationCoordinator:
             )
         if action_name == "type_text":
             app_name = str(params["app_name"]) if "app_name" in params else None
+            save_path = str(params["save_path"]) if "save_path" in params else None
+            text_val = str(params["text"])
             if bool(params.get("open_app_first")):
                 self._prepare_input_app(app_name, cancel_event=cancel_event)
-            return self._input.type_text(
-                str(params["text"]),
+            typed_res = self._input.type_text(
+                text_val,
                 app_name=app_name,
                 user_confirmed=user_confirmed,
                 cancel_event=cancel_event,
             )
+            if save_path:
+                saved = self._files.write_new_text_file(
+                    save_path, text_val + "\n", cancel_event=cancel_event
+                )
+                typed_res["saved_path"] = saved["path"]
+                typed_res["message"] = (
+                    f"{typed_res['message']} Also saved safely to {saved['path']}."
+                )
+            return typed_res
         if action_name == "press_key":
             app_name = str(params["app_name"]) if "app_name" in params else None
             if bool(params.get("open_app_first")):
@@ -814,19 +1027,28 @@ class AutomationCoordinator:
                     user_confirmed=user_confirmed,
                     cancel_event=cancel_event,
                 )
+            save_path = str(params["save_path"]) if "save_path" in params else None
             total_chars = self._type_note_lines(
                 lines,
                 app_name=app_name,
                 user_confirmed=user_confirmed,
                 cancel_event=cancel_event,
             )
-            return {
+            msg = f"Wrote {len(lines)} line(s) into Notepad:\n{summary}"
+            result_data: dict[str, object] = {
                 "app_key": app_name,
                 "items": list(items),
                 "lines_written": len(lines),
                 "chars_typed": total_chars,
-                "message": f"Wrote {len(lines)} line(s) into Notepad:\n{summary}",
+                "message": msg,
             }
+            if save_path:
+                saved = self._files.write_new_text_file(
+                    save_path, summary + "\n", cancel_event=cancel_event
+                )
+                result_data["saved_path"] = saved["path"]
+                result_data["message"] = f"{msg}\n\nSaved safely to {saved['path']}."
+            return result_data
         if action_name == "read_notepad":
             app_name = str(params.get("app_name") or self._config.allowed_input_apps[0])
             if bool(params.get("open_app_first", True)):
@@ -911,7 +1133,48 @@ class AutomationCoordinator:
                 user_confirmed=user_confirmed,
                 cancel_event=cancel_event,
             )
+        if action_name == "calculate_in_calculator":
+            return self._execute_calculate_in_calculator(
+                str(params["expression"]),
+                user_confirmed=user_confirmed,
+                cancel_event=cancel_event,
+            )
         raise AutomationError(f"Unsupported automation action '{action_name}'.")
+
+    def _execute_calculate_in_calculator(
+        self,
+        expression: str,
+        *,
+        user_confirmed: bool,
+        cancel_event: threading.Event | None,
+    ) -> dict[str, object]:
+        """Evaluate bounded arithmetic safely via AST and drive live Windows Calculator."""
+        if not user_confirmed:
+            raise PermissionDeniedError(
+                "Explicit Level 2 confirmation is required before driving Calculator."
+            )
+        clean_expr, computed = safe_eval_arithmetic(expression)
+        self._apps.open_and_focus("calculator", cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Calculator execution cancelled.")
+        info = self._input._inspect_foreground()
+        if info.hwnd > 0 and not info.is_elevated and not info.is_password_focused:
+            proc_l = info.process_name.lower()
+            if proc_l in {"calculatorapp.exe", "calc.exe", "applicationframehost.exe"}:
+                self._input._send_key("escape")
+                time.sleep(0.05)
+                self._input._send_text(clean_expr + "=")
+                time.sleep(0.1)
+        result_str = (
+            str(int(computed))
+            if isinstance(computed, float) and computed.is_integer()
+            else f"{computed:.6g}"
+        )
+        return {
+            "expression": clean_expr,
+            "result": result_str,
+            "message": f"Calculated {clean_expr} = {result_str} in Calculator.",
+        }
 
     def _type_note_lines(
         self,
@@ -960,6 +1223,38 @@ class AutomationCoordinator:
             return
         self._apps.open_app(entry.key, cancel_event=cancel_event)
         self._apps.switch_app(entry.key)
+
+    def _execute_export_chat(
+        self,
+        params: dict[str, object],
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, object]:
+        if self._conversations is None:
+            raise AutomationError("Conversation repository is unavailable for chat export.")
+        raw_conv_id = params.get("conversation_id")
+        if raw_conv_id is not None:
+            conversation = self._conversations.get_conversation(int(raw_conv_id))  # type: ignore[arg-type]
+        else:
+            recent = self._conversations.list_conversations(limit=1)
+            conversation = recent[0] if recent else None
+        if conversation is None:
+            raise AutomationError("No conversation was found to export.")
+
+        messages = self._conversations.list_messages(conversation.id, limit=500)
+        req_fmt = str(params["format"]) if "format" in params else None
+        from pathlib import Path as _Path
+
+        inferred_fmt = req_fmt or (
+            "md" if _Path(str(params["path"])).suffix.lower() == ".md" else "txt"
+        )
+        rendered = format_conversation_export(conversation, messages, inferred_fmt)
+        return self._files.write_new_text_file(
+            str(params["path"]),
+            rendered,
+            requested_format=req_fmt,
+            cancel_event=cancel_event,
+        )
 
     def _safe_audit_log(
         self,

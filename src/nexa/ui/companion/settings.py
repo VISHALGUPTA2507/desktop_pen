@@ -10,6 +10,7 @@ from PySide6.QtCore import QPoint, QRect, QSettings
 from PySide6.QtGui import QGuiApplication
 
 from nexa.core.exceptions import ValidationError
+from nexa.security.validators import validate_ollama_model_name
 from nexa.voice.models import validate_stt_model_name, validate_tts_voice_name
 
 logger = logging.getLogger(__name__)
@@ -36,16 +37,23 @@ class CompanionSettings:
     tts_voice: str = "en_US-lessac-medium"
     speech_speed: float = 1.0
     input_device_index: int | None = None
+    ai_model: str | None = None
 
     def __post_init__(self) -> None:
         clamped = max(MIN_CHARACTER_SIZE, min(MAX_CHARACTER_SIZE, int(self.character_size)))
         clamped_speed = max(0.6, min(1.6, float(self.speech_speed)))
         clean_stt = validate_stt_model_name(self.stt_model)
         clean_tts = validate_tts_voice_name(self.tts_voice)
+        clean_ai_model = (
+            validate_ollama_model_name(self.ai_model)
+            if self.ai_model is not None and str(self.ai_model).strip()
+            else None
+        )
         object.__setattr__(self, "character_size", clamped)
         object.__setattr__(self, "speech_speed", clamped_speed)
         object.__setattr__(self, "stt_model", clean_stt)
         object.__setattr__(self, "tts_voice", clean_tts)
+        object.__setattr__(self, "ai_model", clean_ai_model)
 
 
 def clamp_point_to_rect(point: QPoint, width: int, height: int, bounds: QRect) -> QPoint:
@@ -125,6 +133,15 @@ class CompanionSettingsStore:
             logger.warning("Ignoring invalid TTS voice setting in companion.ini; using default.")
             safe_tts = "en_US-lessac-medium"
 
+        raw_ai_model = self._store.value("ai/model", "")
+        safe_ai_model: str | None = None
+        if raw_ai_model is not None and str(raw_ai_model).strip():
+            try:
+                safe_ai_model = validate_ollama_model_name(str(raw_ai_model))
+            except ValidationError:
+                logger.warning("Ignoring invalid AI model setting in companion.ini.")
+                safe_ai_model = None
+
         return CompanionSettings(
             character_size=self._read_int("companion/character_size", DEFAULT_CHARACTER_SIZE),
             animations_enabled=self._read_bool("companion/animations_enabled", True),
@@ -138,6 +155,7 @@ class CompanionSettingsStore:
             tts_voice=safe_tts,
             speech_speed=self._read_float("voice/speech_speed", 1.0),
             input_device_index=self._read_optional_int("voice/input_device_index"),
+            ai_model=safe_ai_model,
         )
 
     def save(self, settings: CompanionSettings) -> None:
@@ -159,6 +177,10 @@ class CompanionSettingsStore:
             self._store.remove("voice/input_device_index")
         else:
             self._store.setValue("voice/input_device_index", settings.input_device_index)
+        if settings.ai_model is None:
+            self._store.remove("ai/model")
+        else:
+            self._store.setValue("ai/model", settings.ai_model)
         self._store.sync()
 
     def _read_int(self, key: str, default: int) -> int:

@@ -97,6 +97,7 @@ class OllamaProvider:
                 model=model,
                 model_ready=False,
                 version=version,
+                available_models=tuple(models),
                 message=(
                     f"Ollama is running, but model '{model}' is not downloaded. "
                     f"Run: ollama pull {model}"
@@ -109,6 +110,7 @@ class OllamaProvider:
             model=model,
             model_ready=True,
             version=version,
+            available_models=tuple(models),
             message=f"Ollama Ready ({model})",
         )
 

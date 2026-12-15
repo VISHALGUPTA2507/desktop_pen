@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -119,6 +119,28 @@ CREATE INDEX IF NOT EXISTS idx_reminders_task
     ON reminders(task_id);
 """
 
+
+def _split_sql_statements(sql_script: str) -> tuple[str, ...]:
+    """Split a SQL migration script into individual complete SQLite statements."""
+    statements: list[str] = []
+    buffer: list[str] = []
+    for line in sql_script.splitlines(keepends=True):
+        stripped = line.strip()
+        if not buffer and (not stripped or stripped.startswith("--")):
+            continue
+        buffer.append(line)
+        candidate = "".join(buffer)
+        if sqlite3.complete_statement(candidate):
+            cleaned = candidate.strip()
+            if cleaned:
+                statements.append(cleaned)
+            buffer.clear()
+    leftover = "".join(buffer).strip()
+    if leftover:
+        statements.append(leftover)
+    return tuple(statements)
+
+
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _MIGRATION_V1),
     (2, _MIGRATION_V2),
@@ -162,15 +184,43 @@ class DatabaseManager:
             except sqlite3.Error as exc:
                 raise StorageError(f"Failed to initialize SQLite database: {exc}") from exc
 
-    def _apply_migrations(self, conn: sqlite3.Connection) -> None:
+    def _apply_migrations(
+        self,
+        conn: sqlite3.Connection,
+        migrations: Sequence[tuple[int, str]] | None = None,
+    ) -> None:
+        migration_steps = _MIGRATIONS if migrations is None else migrations
         current_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
-        for version, sql in _MIGRATIONS:
+        for version, sql in migration_steps:
             if version <= current_version:
                 continue
-            with conn:
-                conn.executescript(sql)
-                conn.execute(f"PRAGMA user_version = {version};")
+            self._run_single_migration(conn, version, sql)
+            current_version = version
             logger.info("Applied SQLite schema migration v%s", version)
+
+    @staticmethod
+    def _run_single_migration(conn: sqlite3.Connection, version: int, sql: str) -> None:
+        """Execute one schema migration and user_version update atomically."""
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            raise StorageError(f"Invalid SQLite migration version '{version}'.")
+        statements = _split_sql_statements(sql)
+        if not statements:
+            raise StorageError(f"Migration v{version} contains no SQL statements.")
+
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("BEGIN")
+        try:
+            for statement in statements:
+                conn.execute(statement)
+            conn.execute(f"PRAGMA user_version = {version};")
+            conn.commit()
+        except Exception as exc:
+            if conn.in_transaction:
+                conn.rollback()
+            if isinstance(exc, sqlite3.Error):
+                raise
+            raise StorageError(f"Migration v{version} failed: {exc}") from exc
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:

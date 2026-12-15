@@ -66,7 +66,10 @@ def _normalize_command(text: str) -> str:
     """Normalize whitespace, polite prefixes, and trailing punctuation."""
     cleaned = " ".join(text.strip().split())
     cleaned = _POLITE_PREFIX_RE.sub("", cleaned).strip()
-    return _TRAILING_PUNCT_RE.sub("", cleaned).strip()
+    cleaned = _TRAILING_PUNCT_RE.sub("", cleaned).strip()
+    if re.match(r"^(?:open|launch|start|close|exit|quit)\b", cleaned, re.IGNORECASE):
+        cleaned = re.sub(r"\s+for\s+me$", "", cleaned, flags=re.IGNORECASE).strip()
+    return cleaned
 
 
 _KNOWN_SITE_URLS: dict[str, str] = {
@@ -561,6 +564,7 @@ def _has_topic_generation_cue(lower: str) -> bool:
             r"\b(?:type|write|note|put)\s+(?:a\s+|an\s+|the\s+)?"
             r"(?:(?:note|notes|explanation|summary|description|overview|details|"
             r"essay|paragraph|matter)\s+(?:on|about|for|of)|about|on)\b|"
+            r"\bwrite\s+(?:a\s+|an\s+|my\s+)?project\s+(?:introduction|description|overview|summary)\b|"
             r"\b(?:search\s+(?:online|the\s+web|internet))\b",
             lower,
         )
@@ -659,19 +663,59 @@ def _parse_notepad_crud_fast_path(normalized: str, lower: str) -> FastPathMatch 
     return None
 
 
+def _normalize_calc_words(raw_expr: str) -> str:
+    text = " " + raw_expr.strip().lower() + " "
+    replacements = (
+        (" multiplied by ", " * "),
+        (" divided by ", " / "),
+        (" times ", " * "),
+        (" into ", " * "),
+        (" plus ", " + "),
+        (" added to ", " + "),
+        (" minus ", " - "),
+        (" subtracted by ", " - "),
+        (" x ", " * "),
+    )
+    for src, dst in replacements:
+        text = text.replace(src, dst)
+    return " ".join(text.split())
+
+
+def _extract_desktop_save_target(text: str) -> tuple[str, str | None]:
+    """Split optional '... and save it as file.txt on desktop' suffix cleanly."""
+    save_m = re.match(
+        r"^(?P<head>.+?)\s*,?\s*(?:and\s+)?save\s+(?:it\s+|the\s+(?:file|note)\s+)?as\s+"
+        r"[\"']?(?P<fname>[A-Za-z0-9._-]+)[\"']?(?:\s+(?:on|in|to)\s+(?:my\s+)?"
+        r"(?P<root>desktop|documents|downloads))?$",
+        text,
+        re.IGNORECASE,
+    )
+    if save_m:
+        root = (save_m.group("root") or "Desktop").strip().capitalize()
+        fname = save_m.group("fname").strip()
+        if "." not in fname:
+            fname = f"{fname}.txt"
+        return save_m.group("head").strip().rstrip(","), f"{root}/{fname}"
+    return text, None
+
+
 def _parse_notepad_note_fast_path(normalized: str, lower: str) -> FastPathMatch | None:
     """Detect single-prompt self-intro, topic research, or live system/date/time Notepad notes."""
     if any(tok in normalized for tok in ("&&", "||", ";", "|", "`", "$(")):
         return None
-    if not _NOTEPAD_REF_RE.search(lower) or not _NOTE_WRITE_VERB_RE.search(lower):
+    stripped_text, save_path = _extract_desktop_save_target(normalized)
+    stripped_lower = stripped_text.lower()
+    if not _NOTEPAD_REF_RE.search(stripped_lower) or not _NOTE_WRITE_VERB_RE.search(stripped_lower):
         return None
     # Skip non-Notepad input targets (e.g., Chrome rejections must still go through security check)
-    if re.search(r"\b(?:in|into|on)\s+(?:chrome|google\s+chrome|powershell|cmd)\b", lower):
+    if re.search(r"\b(?:in|into|on)\s+(?:chrome|google\s+chrome|powershell|cmd)\b", stripped_lower):
         return None
 
-    items = _extract_note_items(lower)
-    new_tab = bool(re.search(r"\b(?:new\s+tab|fresh\s+note|new\s+note)\b", lower))
-    web_research = bool(re.search(r"\b(?:internet|online|from\s+(?:the\s+)?web|research)\b", lower))
+    items = _extract_note_items(stripped_lower)
+    new_tab = bool(re.search(r"\b(?:new\s+tab|fresh\s+note|new\s+note)\b", stripped_lower))
+    web_research = bool(
+        re.search(r"\b(?:internet|online|from\s+(?:the\s+)?web|research)\b", stripped_lower)
+    )
 
     if items:
         args: dict[str, Any] = {
@@ -683,10 +727,12 @@ def _parse_notepad_note_fast_path(normalized: str, lower: str) -> FastPathMatch 
             args["new_tab"] = True
         if web_research:
             args["web_research"] = True
+        if save_path:
+            args["save_path"] = save_path
         return FastPathMatch(intent="write_notepad_note", arguments=args)
 
-    if _has_topic_generation_cue(lower):
-        topic_match = _TOPIC_CUE_RE.match(normalized)
+    if _has_topic_generation_cue(stripped_lower):
+        topic_match = _TOPIC_CUE_RE.match(stripped_text)
         if topic_match:
             topic = _clean_topic_phrase(topic_match.group("topic"))
             if topic and topic.lower() not in {"something", "text", "anything", "a topic"}:
@@ -700,6 +746,8 @@ def _parse_notepad_note_fast_path(normalized: str, lower: str) -> FastPathMatch 
                     topic_args["new_tab"] = True
                 if web_research:
                     topic_args["web_research"] = True
+                if save_path:
+                    topic_args["save_path"] = save_path
                 return FastPathMatch(intent="write_notepad_note", arguments=topic_args)
 
     return None
@@ -761,7 +809,7 @@ def _parse_browser_compound_fast_path(normalized: str) -> FastPathMatch | None:
     if re.search(
         r"(?:search\s+(?:for\s+)?youtube\b.*\b(?:click|open|select|launch)\s+(?:the\s+)?"
         r"(?:first\s+)?youtube|(?:click|open)\s+(?:the\s+)?youtube\s+"
-        r"(?:button|link|app|application))",
+        r"(?:button|link|app|application)|search\s+(?:for\s+)?youtube\s*,?\s*(?:and\s+)?open\s+(?:the\s+)?(?:website|site|it))",
         sec_lower,
     ):
         return FastPathMatch(
@@ -789,25 +837,30 @@ def _parse_browser_compound_fast_path(normalized: str) -> FastPathMatch | None:
 
     # 3. Chrome search-bar / web-search instructions:
     #    "open chrome and type in the search bar youtube and enter it"
-    #    "open chrome and type youtube in the search bar and enter"
-    #    "open chrome and search python tutorials"
+    #    "open chrome, search for python tutorials and show me the results"
+    second_clean = re.sub(
+        r"\s*(?:,?\s*and\s+)?show\s+(?:me\s+)?(?:the\s+)?results$",
+        "",
+        second,
+        flags=re.IGNORECASE,
+    ).strip()
     bar_after_match = re.match(
         r"^(?:type|write|enter)\s+(?:in|into|on)\s+(?:the\s+)?(?:chrome\s+|google\s+)?"
         r"search\s+bar\s*(?:for|:)?\s*(?P<q>.+)$",
-        second,
+        second_clean,
         re.IGNORECASE,
     )
     bar_before_match = re.match(
         r"^(?:type|write|enter)\s+(?P<q>.+?)\s+(?:in|into|on)\s+(?:the\s+)?"
         r"(?:chrome\s+|google\s+)?search\s+bar(?P<tail>.*)$",
-        second,
+        second_clean,
         re.IGNORECASE,
     )
     web_search_match = re.match(
         r"^(?:search\s+(?:the\s+)?web\s+for|web\s+search(?:\s+for)?|"
         r"search\s+(?:on\s+)?google(?:\s+for)?|google(?:\s+search)?(?:\s+for)?|"
         r"search(?:\s+for)?)\s+(?P<q>.+)$",
-        second,
+        second_clean,
         re.IGNORECASE,
     )
     if re.fullmatch(
@@ -857,6 +910,62 @@ def _parse_phase6_fast_path(
         note_match = _parse_notepad_note_fast_path(normalized, lower)
         if note_match is not None:
             return note_match
+
+    # -2. Calculator computation, Explorer folder, and Notepad literal + desktop save
+    if allow_compound and not any(tok in normalized for tok in ("&&", "||", ";", "|", "`", "$(")):
+        calc_match = re.match(
+            r"^(?:(?:open|launch|start)\s+(?:the\s+)?(?:calculator|calc)\s*(?:,|then|\band\b)\s*)?"
+            r"(?:calculate|compute)\s+(?P<expr>.+?)(?:\s+(?:in|using|on)\s+(?:the\s+)?(?:calculator|calc))?$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if calc_match and (
+            "calculator" in lower or "calc" in lower or re.search(r"\d", calc_match.group("expr"))
+        ):
+            expr_clean = _normalize_calc_words(calc_match.group("expr"))
+            if (
+                expr_clean
+                and re.fullmatch(r"[0-9.+\-*/() ]+", expr_clean)
+                and re.search(r"[+\-*/]", expr_clean)
+            ):
+                return FastPathMatch(
+                    intent="calculate_in_calculator",
+                    arguments={"expression": expr_clean},
+                )
+
+        explorer_folder_match = re.match(
+            r"^(?:(?:open|launch|start)\s+(?:the\s+)?(?:file\s+)?explorer\s*(?:,|then|\band\b)\s*)?"
+            r"(?:open\s+(?:my\s+)?|go\s+to\s+(?:my\s+)?)(?P<folder>downloads|desktop|documents|pictures)(?:\s+folder)?$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if explorer_folder_match:
+            folder_cap = explorer_folder_match.group("folder").strip().capitalize()
+            return FastPathMatch(
+                intent="open_app",
+                arguments={"app_name": "explorer", "path": folder_cap},
+            )
+
+        # Notepad write + save on desktop: "open notepad and write X, save it as f.txt"
+        base_cmd, save_path = _extract_desktop_save_target(normalized)
+        if save_path:
+            np_literal = re.match(
+                r"^(?:open|launch|start)\s+(?:the\s+)?(?:notepad|notebook)\s*(?:,|then|\band\b)\s*(?:type|write)\s+(?P<body>.+)$",
+                base_cmd,
+                re.IGNORECASE,
+            )
+            if np_literal:
+                raw_body = np_literal.group("body").strip().strip("\"'")
+                if raw_body:
+                    return FastPathMatch(
+                        intent="type_text",
+                        arguments={
+                            "text": raw_body,
+                            "app_name": "notepad",
+                            "open_app_first": True,
+                            "save_path": save_path,
+                        },
+                    )
 
     # 0. Single-prompt "<open/launch> <app> and <type/press/click ...>"
     if allow_compound and not any(tok in normalized for tok in ("&&", "||", ";", "|", "`", "$(")):
@@ -1078,7 +1187,34 @@ def parse_fast_path(user_text: str) -> FastPathMatch | None:
     if phase6_match is not None:
         return phase6_match
 
-    # 1. Website / URL opening (must run before generic open_app matching)
+    # 1. Website / URL opening & YouTube search (must run before generic open_app matching)
+    yt_direct_match = re.match(
+        r"^(?:open|launch|go\s+to)\s+(?:the\s+)?youtube(?:\s+(?:using|in|with)\s+(?:google\s+)?chrome)?\s*(?:and\s+)?search(?:\s+for)?\s+(?P<q>.+)$",
+        normalized,
+        re.IGNORECASE,
+    )
+    if yt_direct_match:
+        q_yt = yt_direct_match.group("q").strip().strip("\"'")
+        if q_yt:
+            yt_url = f"https://www.youtube.com/results?search_query={quote_plus(q_yt)}"
+            return FastPathMatch(
+                intent="open_website",
+                arguments={"url": yt_url, "preferred_browser": "chrome"},
+            )
+
+    yt_chrome_match = re.match(
+        r"^(?:open|launch|visit|go\s+to)\s+(?:the\s+)?(?P<site>youtube|google|github|gmail|wikipedia|reddit)"
+        r"\s+(?:using|in|with|on)\s+(?:google\s+)?chrome$",
+        normalized,
+        re.IGNORECASE,
+    )
+    if yt_chrome_match:
+        site_key = yt_chrome_match.group("site").strip().lower()
+        return FastPathMatch(
+            intent="open_website",
+            arguments={"url": _normalize_url_candidate(site_key), "preferred_browser": "chrome"},
+        )
+
     website_match = re.match(
         r"^(?:open|launch|visit|browse|go\s+to)\s+(?:the\s+)?(?:website|site|webpage|url|page)?\s*(.+)$",
         normalized,
@@ -1226,6 +1362,50 @@ def parse_fast_path(user_text: str) -> FastPathMatch | None:
             return FastPathMatch(intent="get_file_info", arguments={"path": target_path})
 
     if re.fullmatch(
+        r"summarize\s+(?:a\s+|the\s+)?(?:local\s+)?(?:text\s+)?(?:document|file)",
+        lower,
+    ):
+        return FastPathMatch(
+            intent="summarize_document",
+            arguments={},
+            confidence=0.5,
+            clarification_prompt=(
+                "Which approved document (.txt, .md, .csv, or .json) would you like summarized?"
+            ),
+        )
+
+    sum_doc_match = re.match(
+        r"^summarize\s+(?:the\s+)?(?:(?:document|file|text\s+file)\s+)?(?P<path>.+?)"
+        r"(?:\s+(?:focusing\s+on|about|for)\s+(?P<focus>.+))?$",
+        normalized,
+        re.IGNORECASE,
+    )
+    if (
+        sum_doc_match
+        and not lower.startswith("summarize this ")
+        and not lower.startswith("summarize the topic")
+    ):
+        doc_candidate = sum_doc_match.group("path").strip().strip("\"'")
+        has_explicit_doc_kw = lower.startswith(
+            (
+                "summarize document ",
+                "summarize the document ",
+                "summarize file ",
+                "summarize the file ",
+            )
+        )
+        looks_like_doc_file = (
+            "/" in doc_candidate
+            or "\\" in doc_candidate
+            or doc_candidate.lower().endswith((".txt", ".md", ".csv", ".json"))
+        )
+        if doc_candidate and (has_explicit_doc_kw or looks_like_doc_file):
+            args: dict[str, Any] = {"path": doc_candidate}
+            if sum_doc_match.group("focus"):
+                args["focus"] = sum_doc_match.group("focus").strip().strip("\"'")
+            return FastPathMatch(intent="summarize_document", arguments=args)
+
+    if re.fullmatch(
         r"read\s+(?:a\s+)?(?:text\s+)?(?:document|file)",
         lower,
     ):
@@ -1265,6 +1445,40 @@ def parse_fast_path(user_text: str) -> FastPathMatch | None:
             confidence=0.5,
             clarification_prompt="Which file path should I rename, and what is the new filename?",
         )
+
+    if re.fullmatch(
+        r"(?:export|save)\s+(?:this\s+|current\s+|the\s+)?(?:chat|conversation)"
+        r"(?:\s+(?:history|transcript))?(?:\s+as\s+(?:markdown|md|text|txt))?",
+        lower,
+    ):
+        return FastPathMatch(
+            intent="export_chat",
+            arguments={},
+            confidence=0.5,
+            clarification_prompt=(
+                "Where should I save the exported chat (.md or .txt inside an approved folder)?"
+            ),
+        )
+
+    export_match = re.match(
+        r"^(?:export|save)\s+(?:(?:this|current|the)\s+)?(?:chat|conversation)"
+        r"(?:\s+#?(?P<conv_id>\d+))?"
+        r"(?:\s+(?:history|transcript))?"
+        r"(?:\s+as\s+(?P<fmt>markdown|md|plain\s+text|text|txt))?"
+        r"\s+(?:to|at|into|as)\s+(?P<path>.+)$",
+        normalized,
+        re.IGNORECASE,
+    )
+    if export_match:
+        raw_dest = export_match.group("path").strip().strip("\"'")
+        if raw_dest:
+            exp_args: dict[str, Any] = {"path": raw_dest}
+            if export_match.group("conv_id"):
+                exp_args["conversation_id"] = int(export_match.group("conv_id"))
+            if export_match.group("fmt"):
+                fmt_raw = export_match.group("fmt").strip().lower()
+                exp_args["format"] = "md" if fmt_raw in {"md", "markdown"} else "txt"
+            return FastPathMatch(intent="export_chat", arguments=exp_args)
 
     named_folder_match = re.match(
         r"^(?:create|make)\s+(?:a\s+)?(?:new\s+)?folder\s+(?:named|called)\s+[\"']?(.+?)[\"']?"
@@ -1353,10 +1567,55 @@ def parse_fast_path(user_text: str) -> FastPathMatch | None:
         return FastPathMatch(intent="get_disk_space", arguments=args)
 
     if re.fullmatch(
-        r"(?:(?:check|show|get|tell\s+me)\s+(?:my\s+)?)?wi-?fi(?:\s+status|\s+connection)?|(?:am\s+i\s+connected\s+to\s+wi-?fi|is\s+wi-?fi\s+connected)",
+        r"(?:(?:check|show|get|tell\s+me)\s+(?:my\s+)?)?wi-?fi(?:\s+status|\s+connection|\s+signal(?:\s+strength)?)?|"
+        r"(?:am\s+i\s+connected\s+to\s+wi-?fi|is\s+(?:my\s+)?wi-?fi\s+connected|"
+        r"what\s+is\s+(?:my\s+)?wi-?fi\s+signal(?:\s+strength)?|check\s+(?:the\s+)?wi-?fi\s+signal)",
         lower,
     ):
         return FastPathMatch(intent="get_wifi_status", arguments={})
+
+    if re.fullmatch(
+        r"(?:(?:check|show|get|tell\s+me)\s+(?:whether\s+(?:my\s+)?)?)?(?:internet(?:\s+connection|\s+status|\s+is\s+working)?)|"
+        r"(?:am\s+i\s+(?:connected\s+to\s+(?:the\s+)?internet|online)|"
+        r"is\s+(?:my\s+)?internet\s+(?:working|connected|on|up)|"
+        r"tell\s+me\s+(?:whether|if)\s+(?:my\s+)?internet\s+is\s+working)",
+        lower,
+    ):
+        return FastPathMatch(intent="get_internet_status", arguments={})
+
+    if re.fullmatch(
+        r"(?:what\s+is\s+(?:my\s+)?(?:operating\s+system|os|windows\s+version)|"
+        r"(?:check|show|get)\s+(?:my\s+)?(?:operating\s+system|os(?:\s+info|\s+version)?))",
+        lower,
+    ):
+        return FastPathMatch(intent="get_os_info", arguments={})
+
+    if re.fullmatch(
+        r"(?:(?:list|show|discover|find)\s+(?:all\s+)?(?:installed\s+|available\s+)?(?:apps|applications|programs)|"
+        r"what\s+(?:apps|applications|programs)\s+are\s+installed(?:\s+on\s+my\s+pc)?)",
+        lower,
+    ):
+        return FastPathMatch(intent="discover_apps", arguments={})
+
+    if re.fullmatch(
+        r"(?:which|what)\s+(?:apps|applications|programs)\s+are\s+(?:currently\s+)?running|"
+        r"(?:list|show)\s+(?:currently\s+)?running\s+(?:apps|applications|windows)",
+        lower,
+    ):
+        return FastPathMatch(intent="list_running_apps", arguments={})
+
+    close_app_match = re.match(
+        r"^(?:close|exit|quit)\s+(?:the\s+|my\s+)?(?P<app>.+)$",
+        normalized,
+        re.IGNORECASE,
+    )
+    if close_app_match:
+        close_target = close_app_match.group("app").strip().strip("\"'")
+        if close_target and not any(
+            w in close_target.lower() for w in ("nexa", "companion", "popup", "window", "tab")
+        ):
+            canonical_close = _APP_ALIASES.get(close_target.lower(), close_target)
+            return FastPathMatch(intent="close_app", arguments={"app_name": canonical_close})
 
     # 4b. Level 2 system control commands (all still require Level 2 confirmation)
     if re.fullmatch(
@@ -1388,17 +1647,41 @@ def parse_fast_path(user_text: str) -> FastPathMatch | None:
         return FastPathMatch(intent="open_app", arguments={"app_name": "chrome"})
 
     app_match = re.match(
-        r"^(?:open|launch|start|run)\s+(?:the\s+)?(.+)$", normalized, re.IGNORECASE
+        r"^(?P<verb>open|launch|start|run|i\s+need)\s+(?:the\s+|my\s+)?(?P<target>.+)$",
+        normalized,
+        re.IGNORECASE,
     )
     if app_match:
-        raw_target = app_match.group(1).strip()
+        verb = app_match.group("verb").strip().lower()
+        raw_target = app_match.group("target").strip()
         raw_lower = raw_target.lower()
         canonical_app = _APP_ALIASES.get(raw_lower)
         if canonical_app is not None:
             return FastPathMatch(intent="open_app", arguments={"app_name": canonical_app})
-        # Preserve suspicious targets with shell tokens or explicit app-like short names
-        # so the downstream security validator catches them rather than ignoring them.
-        if any(tok in raw_target for tok in ("&&", "||", ";", "|", "`", "$(")):
+        has_shell_tokens = any(
+            tok in raw_target for tok in ("&&", "||", ";", "|", "`", "$(", ".exe")
+        )
+        if verb == "run" and not has_shell_tokens:
+            return None
+        looks_ambiguous_or_chat = bool(
+            re.match(
+                r"^(?:teaching|learning|explaining|helping|writing|coding|"
+                r"that\b|this\b|something\b|anything\b|it\b|them\b|those\b)",
+                raw_lower,
+            )
+            or "_" in raw_target
+        )
+        looks_like_file_or_url = bool(
+            "/" in raw_target
+            or "\\" in raw_target
+            or "://" in raw_target
+            or ("." in Path(raw_target).name and not raw_lower.endswith(".exe"))
+        )
+        if has_shell_tokens or (
+            not looks_ambiguous_or_chat
+            and not looks_like_file_or_url
+            and len(raw_target.split()) <= 5
+        ):
             return FastPathMatch(intent="open_app", arguments={"app_name": raw_target})
 
     return None

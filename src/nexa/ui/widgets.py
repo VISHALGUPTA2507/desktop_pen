@@ -17,24 +17,28 @@ from PySide6.QtWidgets import (
 
 
 class ChatInputEdit(QPlainTextEdit):
-    """Multi-line prompt editor where Enter sends and Shift+Enter inserts newline."""
+    """Multi-line prompt editor where Enter or Ctrl+Enter sends and Shift+Enter inserts newline."""
 
     send_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("ChatInput")
-        self.setPlaceholderText("Ask NEXA anything... (Enter to send, Shift+Enter for new line)")
+        self.setPlaceholderText(
+            "Ask NEXA anything... (Enter / Ctrl+Enter to send, Shift+Enter for new line)"
+        )
         self.setFixedHeight(76)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
-        """Send message on Enter unless Shift is held."""
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (
-            event.modifiers() & Qt.KeyboardModifier.ShiftModifier
-        ):
-            event.accept()
-            self.send_requested.emit()
-            return
+        """Send message on Enter or Ctrl+Enter unless Shift is held without Ctrl."""
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            modifiers = event.modifiers()
+            if (modifiers & Qt.KeyboardModifier.ControlModifier) or not (
+                modifiers & Qt.KeyboardModifier.ShiftModifier
+            ):
+                event.accept()
+                self.send_requested.emit()
+                return
         super().keyPressEvent(event)
 
 

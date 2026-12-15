@@ -1233,7 +1233,7 @@ def test_activity_execution_vs_task_creation_routing_and_poisoned_llm_guards(
         assert c2.kind == IntentKind.ACTION and c2.request is not None
         assert c2.request.action_name == "create_task"
 
-        r1 = h.controller.route_user_input("Remind me to study SQL at 6 PM", use_llm=False)
+        r1 = h.controller.route_user_input("Remind me to study SQL tomorrow at 6 PM", use_llm=False)
         assert r1.kind == IntentKind.ACTION and r1.request is not None
         assert r1.request.action_name == "create_reminder"
         ex_r1 = h.controller.execute_automation_action(r1.request)
@@ -1352,7 +1352,7 @@ def test_main_chat_and_quick_chat_execute_activities_without_creating_tasks_or_d
         assert main_win.tasks_panel.task_list.item(0).text().find("learn Python") >= 0
 
         # 4. Reminder & task completion in Quick Chat + Main Chat work cleanly
-        quick_chat.input_edit.setPlainText("Remind me to study SQL at 6 PM")
+        quick_chat.input_edit.setPlainText("Remind me to study SQL tomorrow at 6 PM")
         quick_chat.send_button.click()
         qtbot.waitUntil(
             lambda: not quick_chat._is_streaming_local and not h.ui_coord.is_busy, timeout=3000

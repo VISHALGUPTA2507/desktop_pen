@@ -7,8 +7,9 @@ import threading
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QPoint, QRect, Qt, QThread, Signal, Slot
-from PySide6.QtGui import QCloseEvent, QGuiApplication
+from PySide6.QtGui import QCloseEvent, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -73,6 +74,9 @@ class QuickChatPopup(QFrame):
         self.setFixedSize(390, 470)
         self._apply_flags(always_on_top)
         self._build_ui()
+        self._escape_shortcut = QShortcut(QKeySequence("Escape"), self)
+        self._escape_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._escape_shortcut.activated.connect(self.handle_escape_shortcut)
         self._connect_coordinator()
         self._connect_voice_bridge()
         self._connect_turn_helper()
@@ -208,6 +212,7 @@ class QuickChatPopup(QFrame):
         self._coordinator.busy_changed.connect(self._on_coordinator_busy_changed)
         self._coordinator.health_updated.connect(self._on_health_updated)
         self._coordinator.mute_changed.connect(self._sync_mute_button)
+        self._coordinator.model_changed.connect(self._on_model_changed)
 
     def _connect_voice_bridge(self) -> None:
         if self._voice_bridge is None:
@@ -306,6 +311,10 @@ class QuickChatPopup(QFrame):
     def _sync_mute_button(self, muted: bool) -> None:
         if self._voice_bridge is not None:
             self.mute_button.setText("TTS: OFF" if muted else "TTS: ON")
+
+    @Slot(str)
+    def _on_model_changed(self, model_name: str) -> None:
+        self.status_label.setText(model_name)
 
     @Slot(object)
     def _on_health_updated(self, status: AIHealthStatus) -> None:
@@ -427,7 +436,7 @@ class QuickChatPopup(QFrame):
         self.transcript.finalize_stream()
         self._set_streaming_ui(False)
         self._cancel_event = None
-        if self._voice_bridge is not None:
+        if self._voice_bridge is not None and not self._turn_helper.last_reply_suppress_tts:
             self._voice_bridge.speak_text(message_text)
         self._suppress_self_sync = True
         try:
@@ -562,6 +571,26 @@ class QuickChatPopup(QFrame):
             self.loading_label.setText("Stopping...")
         if self._voice_bridge is not None:
             self._voice_bridge.stop_speaking()
+
+    @Slot()
+    def handle_escape_shortcut(self) -> None:
+        """Cancel active Quick Chat work, or hide the popup cleanly without quitting NEXA."""
+        if QApplication.activeModalWidget() is not None:
+            return
+        if self._voice_bridge is not None and self._voice_bridge.is_recording:
+            self._voice_bridge.cancel_recording()
+            return
+        if (
+            self._is_streaming_local
+            or self._cancel_event is not None
+            or self._turn_helper.is_running
+        ):
+            self.cancel_active_stream()
+            return
+        if self._voice_bridge is not None and self._voice_bridge.is_speaking:
+            self._voice_bridge.stop_speaking()
+            return
+        self.hide()
 
     @Slot(str)
     def show_error(self, message: str) -> None:

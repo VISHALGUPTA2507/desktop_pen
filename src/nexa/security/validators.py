@@ -75,6 +75,9 @@ ALLOWED_INPUT_HOTKEYS: frozenset[str] = frozenset(
     }
 )
 ALLOWED_MOUSE_BUTTONS: frozenset[str] = frozenset({"left", "right", "double"})
+SUPPORTED_CHAT_EXPORT_EXTENSIONS: frozenset[str] = frozenset({".md", ".txt"})
+_EXPORT_INVALID_NAME_CHARS = frozenset('<>:"|?*\x00')
+_OLLAMA_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
 _SENSITIVE_MEMORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "private_key",
@@ -293,6 +296,12 @@ def resolve_user_path_candidate(raw_path: str, approved_roots: Sequence[Path]) -
                 home_root = (Path.home() / folder_name.capitalize()).resolve()
                 if home_root in resolved_roots:
                     return home_root.joinpath(*parts[1:])
+                named_root = next(
+                    (root for root in resolved_roots if root.name.lower() == folder_name),
+                    None,
+                )
+                if named_root is not None:
+                    return named_root.joinpath(*parts[1:])
     return candidate
 
 
@@ -575,3 +584,66 @@ def validate_mouse_coordinates(
             f"Unsupported mouse button '{button}'. Must be 'left', 'right', or 'double'."
         )
     return x, y, clean_btn
+
+
+def validate_export_file_path(
+    raw_path: str,
+    approved_roots: Sequence[Path],
+    *,
+    requested_format: str | None = None,
+) -> tuple[Path, str]:
+    """Validate an approved .md or .txt chat-export destination path."""
+    if not isinstance(raw_path, str) or "\x00" in raw_path or _CONTROL_CHARS_RE.search(raw_path):
+        raise ValidationError("Export path must be valid text without control characters.")
+    cleaned = raw_path.strip().strip("\"'")
+    if not cleaned:
+        raise ValidationError("Export destination path cannot be empty.")
+
+    candidate = resolve_user_path_candidate(cleaned, approved_roots)
+    resolved = validate_approved_filesystem_path(candidate, approved_roots)
+
+    leaf = resolved.name
+    if not leaf or leaf in {".", ".."} or any(ch in _EXPORT_INVALID_NAME_CHARS for ch in leaf):
+        raise ValidationError("Export filename must be a plain valid filename.")
+
+    ext = resolved.suffix.lower()
+    if ext not in SUPPORTED_CHAT_EXPORT_EXTENSIONS:
+        raise ValidationError(
+            f"Unsupported export extension '{ext or '(none)'}'. Only .md and .txt are allowed."
+        )
+
+    fmt_ext = ext.lstrip(".")
+    if requested_format is not None:
+        clean_fmt = str(requested_format).strip().lower().lstrip(".")
+        fmt_aliases = {"md": "md", "markdown": "md", "txt": "txt", "text": "txt"}
+        normalized_fmt = fmt_aliases.get(clean_fmt)
+        if normalized_fmt is None:
+            raise ValidationError(
+                f"Unsupported export format '{requested_format}'. Use 'md' or 'txt'."
+            )
+        if normalized_fmt != fmt_ext:
+            raise ValidationError(
+                f"Export format '{normalized_fmt}' does not match file extension '{ext}'."
+            )
+        fmt_ext = normalized_fmt
+
+    return resolved, fmt_ext
+
+
+def validate_ollama_model_name(model_name: object) -> str:
+    """Validate a local Ollama model identifier without URLs, traversal, or control chars."""
+    if not isinstance(model_name, str):
+        raise ValidationError("Ollama model name must be a string.")
+    cleaned = model_name.strip()
+    if (
+        not cleaned
+        or "://" in cleaned
+        or ".." in cleaned
+        or "//" in cleaned
+        or cleaned.startswith(("/", "\\", "-"))
+        or any(ch in _SHELL_META_CHARS for ch in cleaned)
+        or _CONTROL_CHARS_RE.search(cleaned)
+        or not _OLLAMA_MODEL_NAME_RE.fullmatch(cleaned)
+    ):
+        raise ValidationError(f"Invalid Ollama model identifier '{model_name}'.")
+    return cleaned

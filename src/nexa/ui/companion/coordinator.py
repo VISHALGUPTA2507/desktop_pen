@@ -21,6 +21,8 @@ class CompanionCoordinator(QObject):
     mute_changed = Signal(bool)
     reminder_triggered = Signal(object)
     phase5_data_changed = Signal(str)
+    audit_data_changed = Signal()
+    model_changed = Signal(str)
     action_proposed = Signal(object)
     action_rejected = Signal(str)
     clarification_requested = Signal(str)
@@ -128,6 +130,14 @@ class CompanionCoordinator(QObject):
     def notify_phase5_data_changed(self, domain: str) -> None:
         """Notify Memory, Tasks, or Reminders panels to refresh from SQLite."""
         self.phase5_data_changed.emit(domain)
+
+    def notify_audit_data_changed(self) -> None:
+        """Notify Activity panel to refresh audit history from SQLite."""
+        self.audit_data_changed.emit()
+
+    def notify_model_changed(self, model_name: str) -> None:
+        """Broadcast updated active Ollama model across Full Chat and Quick Chat."""
+        self.model_changed.emit(model_name)
 
     def notify_reminder_triggered(self, payload: object) -> None:
         """Broadcast a triggered reminder alert across desktop surfaces safely."""

@@ -75,7 +75,10 @@ _SENSITIVE_WINDOW_TITLE_TERMS = (
     "lock screen",
 )
 
+_VK_SHIFT = 0x10
 _VK_CONTROL = 0x11
+_VK_MENU = 0x12
+_VK_RETURN = 0x0D
 _CF_UNICODETEXT = 13
 _GMEM_MOVEABLE = 0x0002
 _VK_BY_KEY: dict[str, tuple[int, bool]] = {
@@ -420,77 +423,162 @@ def default_send_mouse_click(
     return _send_input_array(events)
 
 
+def _release_stuck_modifiers(*, max_wait_seconds: float = 0.25) -> None:
+    """Wait briefly for physical modifier keys to release and clear any stuck virtual state."""
+    if sys.platform != "win32":
+        return
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    mods = (_VK_SHIFT, _VK_CONTROL, _VK_MENU, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5)
+    deadline = time.monotonic() + max_wait_seconds
+    while time.monotonic() < deadline:
+        if not any(int(user32.GetAsyncKeyState(vk)) & 0x8000 for vk in mods):
+            break
+        time.sleep(0.015)
+
+    release_events: list[_INPUT] = []
+    for vk in mods:
+        if int(user32.GetAsyncKeyState(vk)) & 0x8000:
+            release_events.append(
+                _INPUT(
+                    type=_INPUT_KEYBOARD,
+                    ki=_KEYBDINPUT(
+                        wVk=vk,
+                        wScan=0,
+                        dwFlags=_KEYEVENTF_KEYUP,
+                        time=0,
+                        dwExtraInfo=0,
+                    ),
+                )
+            )
+    if release_events:
+        try:
+            _send_input_array(release_events)
+            time.sleep(0.01)
+        except AutomationError:
+            pass
+
+
 def default_send_unicode_text(text: str) -> int:
-    """Inject a bounded plain-text chunk via SendInput KEYEVENTF_UNICODE."""
+    """Inject a bounded plain-text chunk atomically via SendInput KEYEVENTF_UNICODE."""
     events: list[_INPUT] = []
-    utf16 = text.encode("utf-16-le")
-    for idx in range(0, len(utf16), 2):
-        code_unit = int.from_bytes(utf16[idx : idx + 2], "little")
-        events.append(
-            _INPUT(
-                type=_INPUT_KEYBOARD,
-                ki=_KEYBDINPUT(
-                    wVk=0,
-                    wScan=code_unit,
-                    dwFlags=_KEYEVENTF_UNICODE,
-                    time=0,
-                    dwExtraInfo=0,
-                ),
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    for ch in normalized:
+        if ch == "\n":
+            events.append(
+                _INPUT(
+                    type=_INPUT_KEYBOARD,
+                    ki=_KEYBDINPUT(wVk=_VK_RETURN, wScan=0, dwFlags=0, time=0, dwExtraInfo=0),
+                )
             )
-        )
-        events.append(
-            _INPUT(
-                type=_INPUT_KEYBOARD,
-                ki=_KEYBDINPUT(
-                    wVk=0,
-                    wScan=code_unit,
-                    dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP,
-                    time=0,
-                    dwExtraInfo=0,
-                ),
+            events.append(
+                _INPUT(
+                    type=_INPUT_KEYBOARD,
+                    ki=_KEYBDINPUT(
+                        wVk=_VK_RETURN,
+                        wScan=0,
+                        dwFlags=_KEYEVENTF_KEYUP,
+                        time=0,
+                        dwExtraInfo=0,
+                    ),
+                )
             )
-        )
+            continue
+        utf16 = ch.encode("utf-16-le")
+        for idx in range(0, len(utf16), 2):
+            code_unit = int.from_bytes(utf16[idx : idx + 2], "little")
+            events.append(
+                _INPUT(
+                    type=_INPUT_KEYBOARD,
+                    ki=_KEYBDINPUT(
+                        wVk=0,
+                        wScan=code_unit,
+                        dwFlags=_KEYEVENTF_UNICODE,
+                        time=0,
+                        dwExtraInfo=0,
+                    ),
+                )
+            )
+            events.append(
+                _INPUT(
+                    type=_INPUT_KEYBOARD,
+                    ki=_KEYBDINPUT(
+                        wVk=0,
+                        wScan=code_unit,
+                        dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP,
+                        time=0,
+                        dwExtraInfo=0,
+                    ),
+                )
+            )
     return _send_input_array(events)
 
 
 def default_send_unicode_text_paced(
     text: str,
     *,
-    char_delay_seconds: float = 0.008,
-    key_hold_seconds: float = 0.003,
+    char_delay_seconds: float = 0.005,
+    key_hold_seconds: float = 0.0,
 ) -> int:
-    """Send each UTF-16 unit with split KEYDOWN/KEYUP calls for WinUI/RichEdit accuracy."""
+    """Send atomic [KEYDOWN, KEYUP] batches per character so Win32/WinUI never repeats keys.
+
+    Splitting KEYDOWN and KEYUP across sleep calls allows Windows typematic auto-repeat
+    or scheduler jitter to inject repeated letters (e.g. 'HHHHHHH'). Bundling both in one
+    SendInput call per character guarantees zero stuck keys while pacing between characters.
+    """
+    _ = key_hold_seconds  # Retained for API compatibility; never split KEYDOWN/KEYUP across sleeps.
+    _release_stuck_modifiers()
     total_events = 0
-    utf16 = text.encode("utf-16-le")
-    unit_count = len(utf16) // 2
-    for unit_idx in range(unit_count):
-        offset = unit_idx * 2
-        code_unit = int.from_bytes(utf16[offset : offset + 2], "little")
-        down_ev = _INPUT(
-            type=_INPUT_KEYBOARD,
-            ki=_KEYBDINPUT(
-                wVk=0,
-                wScan=code_unit,
-                dwFlags=_KEYEVENTF_UNICODE,
-                time=0,
-                dwExtraInfo=0,
-            ),
-        )
-        up_ev = _INPUT(
-            type=_INPUT_KEYBOARD,
-            ki=_KEYBDINPUT(
-                wVk=0,
-                wScan=code_unit,
-                dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP,
-                time=0,
-                dwExtraInfo=0,
-            ),
-        )
-        total_events += _send_input_array([down_ev])
-        if key_hold_seconds > 0:
-            time.sleep(key_hold_seconds)
-        total_events += _send_input_array([up_ev])
-        if char_delay_seconds > 0 and unit_idx + 1 < unit_count:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    char_count = len(normalized)
+    for idx, ch in enumerate(normalized):
+        if ch == "\n":
+            batch = [
+                _INPUT(
+                    type=_INPUT_KEYBOARD,
+                    ki=_KEYBDINPUT(wVk=_VK_RETURN, wScan=0, dwFlags=0, time=0, dwExtraInfo=0),
+                ),
+                _INPUT(
+                    type=_INPUT_KEYBOARD,
+                    ki=_KEYBDINPUT(
+                        wVk=_VK_RETURN,
+                        wScan=0,
+                        dwFlags=_KEYEVENTF_KEYUP,
+                        time=0,
+                        dwExtraInfo=0,
+                    ),
+                ),
+            ]
+        else:
+            utf16 = ch.encode("utf-16-le")
+            batch = []
+            for offset in range(0, len(utf16), 2):
+                code_unit = int.from_bytes(utf16[offset : offset + 2], "little")
+                batch.append(
+                    _INPUT(
+                        type=_INPUT_KEYBOARD,
+                        ki=_KEYBDINPUT(
+                            wVk=0,
+                            wScan=code_unit,
+                            dwFlags=_KEYEVENTF_UNICODE,
+                            time=0,
+                            dwExtraInfo=0,
+                        ),
+                    )
+                )
+                batch.append(
+                    _INPUT(
+                        type=_INPUT_KEYBOARD,
+                        ki=_KEYBDINPUT(
+                            wVk=0,
+                            wScan=code_unit,
+                            dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP,
+                            time=0,
+                            dwExtraInfo=0,
+                        ),
+                    )
+                )
+        total_events += _send_input_array(batch)
+        if char_delay_seconds > 0 and idx + 1 < char_count:
             time.sleep(char_delay_seconds)
     return total_events
 
@@ -550,6 +638,21 @@ def default_send_hotkey(canonical_hotkey: str) -> int:
     return _send_input_array(events)
 
 
+def _open_clipboard_with_retry(
+    user32: Any,
+    *,
+    retries: int = 12,
+    delay_seconds: float = 0.015,
+) -> bool:
+    """Open the Windows clipboard with brief retries for transient lock contention."""
+    for idx in range(max(1, retries)):
+        if user32.OpenClipboard(None):
+            return True
+        if idx + 1 < retries:
+            time.sleep(delay_seconds)
+    return False
+
+
 def _clipboard_unicode_get() -> str | None:
     """Read CF_UNICODETEXT from the Windows clipboard safely."""
     if sys.platform != "win32":
@@ -560,7 +663,7 @@ def _clipboard_unicode_get() -> str | None:
     kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
     kernel32.GlobalLock.restype = ctypes.c_void_p
     kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-    if not user32.OpenClipboard(None):
+    if not _open_clipboard_with_retry(user32):
         return None
     try:
         handle = user32.GetClipboardData(_CF_UNICODETEXT)
@@ -577,10 +680,10 @@ def _clipboard_unicode_get() -> str | None:
         user32.CloseClipboard()
 
 
-def _clipboard_unicode_set(text: str | None) -> None:
+def _clipboard_unicode_set(text: str | None) -> bool:
     """Replace or clear CF_UNICODETEXT on the Windows clipboard safely."""
     if sys.platform != "win32":
-        return
+        return False
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
@@ -590,40 +693,208 @@ def _clipboard_unicode_set(text: str | None) -> None:
     kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
     user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
     user32.SetClipboardData.restype = ctypes.c_void_p
-    if not user32.OpenClipboard(None):
-        return
+    if not _open_clipboard_with_retry(user32):
+        return False
     try:
         user32.EmptyClipboard()
         if not text:
-            return
+            return True
         encoded = (text + "\x00").encode("utf-16-le")
         handle = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(encoded))
         if not handle:
-            return
+            return False
         ptr = kernel32.GlobalLock(handle)
         if not ptr:
-            return
+            return False
         try:
             ctypes.memmove(ptr, encoded, len(encoded))
         finally:
             kernel32.GlobalUnlock(handle)
-        user32.SetClipboardData(_CF_UNICODETEXT, handle)
+        return bool(user32.SetClipboardData(_CF_UNICODETEXT, handle))
     finally:
         user32.CloseClipboard()
+
+
+def _clipboard_is_text_only_or_empty() -> bool:
+    """Return True if clipboard contains only text or is empty (never clobber images/files)."""
+    if sys.platform != "win32":
+        return False
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    count = int(user32.CountClipboardFormats())
+    if count == 0:
+        return True
+    return bool(
+        user32.IsClipboardFormatAvailable(_CF_UNICODETEXT)
+        and not user32.IsClipboardFormatAvailable(15)  # CF_HDROP (files)
+        and not user32.IsClipboardFormatAvailable(2)  # CF_BITMAP
+    )
+
+
+def default_send_hotkey_paced(canonical_hotkey: str) -> int:
+    """Inject an allowlisted Ctrl+<key> shortcut with hardware scan codes and hold delay.
+
+    Windows 11 WinUI 3 apps (e.g., RichEditD2DPT Notepad) ignore single-batch Ctrl+<key>
+    SendInput calls with zero scan code or 0ms modifier overlap.
+    """
+    parts = canonical_hotkey.split("+")
+    if len(parts) != 2 or parts[0] != "ctrl" or parts[1] not in _VK_BY_HOTKEY_CHAR:
+        raise PermissionDeniedError(f"Hotkey '{canonical_hotkey}' is blocked.")
+    target_vk = _VK_BY_HOTKEY_CHAR[parts[1]]
+    lctrl_vk = 0xA2  # VK_LCONTROL
+    if sys.platform == "win32":
+        user32 = ctypes.windll.user32
+        ctrl_scan = int(user32.MapVirtualKeyW(lctrl_vk, 0))
+        key_scan = int(user32.MapVirtualKeyW(target_vk, 0))
+    else:
+        ctrl_scan = 0
+        key_scan = 0
+
+    total = _send_input_array(
+        [
+            _INPUT(
+                type=_INPUT_KEYBOARD,
+                ki=_KEYBDINPUT(wVk=lctrl_vk, wScan=ctrl_scan, dwFlags=0, time=0, dwExtraInfo=0),
+            )
+        ]
+    )
+    try:
+        time.sleep(0.03)
+        total += _send_input_array(
+            [
+                _INPUT(
+                    type=_INPUT_KEYBOARD,
+                    ki=_KEYBDINPUT(
+                        wVk=target_vk, wScan=key_scan, dwFlags=0, time=0, dwExtraInfo=0
+                    ),
+                )
+            ]
+        )
+        time.sleep(0.025)
+        total += _send_input_array(
+            [
+                _INPUT(
+                    type=_INPUT_KEYBOARD,
+                    ki=_KEYBDINPUT(
+                        wVk=target_vk,
+                        wScan=key_scan,
+                        dwFlags=_KEYEVENTF_KEYUP,
+                        time=0,
+                        dwExtraInfo=0,
+                    ),
+                )
+            ]
+        )
+        time.sleep(0.03)
+    finally:
+        total += _send_input_array(
+            [
+                _INPUT(
+                    type=_INPUT_KEYBOARD,
+                    ki=_KEYBDINPUT(
+                        wVk=lctrl_vk,
+                        wScan=ctrl_scan,
+                        dwFlags=_KEYEVENTF_KEYUP,
+                        time=0,
+                        dwExtraInfo=0,
+                    ),
+                )
+            ]
+        )
+    return total
+
+
+def default_paste_unicode_text(text: str) -> int:
+    """Safely paste plain Unicode text in non-password windows while restoring prior clipboard."""
+    if sys.platform != "win32":
+        raise AutomationError("Clipboard paste is supported on Windows only.")
+    _release_stuck_modifiers()
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    previous_clip = _clipboard_unicode_get()
+    try:
+        if not _clipboard_unicode_set(normalized):
+            return default_send_unicode_text_paced(normalized)
+        time.sleep(0.06)
+        events = default_send_hotkey_paced("ctrl+v")
+        time.sleep(0.16)
+        return events
+    finally:
+        _clipboard_unicode_set(previous_clip)
+
+
+def _read_focused_edit_control_text() -> str | None:
+    """Safely read plain text from a focused non-password Edit/RichEdit control via Win32."""
+    if sys.platform != "win32":
+        return None
+    fg = default_inspect_foreground_window()
+    if fg.hwnd <= 0 or fg.is_password_focused or fg.is_elevated:
+        return None
+    user32 = ctypes.windll.user32
+    tid = int(user32.GetWindowThreadProcessId(fg.hwnd, None))
+    if tid <= 0:
+        return None
+    gui = _GUITHREADINFO()
+    gui.cbSize = ctypes.sizeof(_GUITHREADINFO)
+    if not user32.GetGUIThreadInfo(tid, ctypes.byref(gui)):
+        return None
+    focus_hwnd = int(gui.hwndFocus or 0)
+    if focus_hwnd <= 0:
+        return None
+    cls_buf = ctypes.create_unicode_buffer(128)
+    user32.GetClassNameW(focus_hwnd, cls_buf, 128)
+    cls_name = cls_buf.value.lower()
+    if "edit" not in cls_name:
+        return None
+
+    wm_gettextlength = 0x000E
+    wm_gettext = 0x000D
+    length_res = _ULONG_PTR(0)
+    ok_len = user32.SendMessageTimeoutW(
+        focus_hwnd, wm_gettextlength, 0, 0, _SMTO_ABORTIFHUNG, 200, ctypes.byref(length_res)
+    )
+    if not ok_len:
+        return None
+    char_count = int(length_res.value)
+    if char_count <= 0:
+        return ""
+    capped_chars = min(char_count, 100_000)
+    buf = ctypes.create_unicode_buffer(capped_chars + 1)
+    copied_res = _ULONG_PTR(0)
+    ok_text = user32.SendMessageTimeoutW(
+        focus_hwnd, wm_gettext, capped_chars + 1, buf, _SMTO_ABORTIFHUNG, 300, ctypes.byref(copied_res)
+    )
+    if not ok_text:
+        return None
+    return buf.value[: int(copied_res.value)]
 
 
 def default_read_foreground_text() -> str:
     """Copy text from the verified foreground editor while preserving prior clipboard."""
     if sys.platform != "win32":
         raise AutomationError("Reading desktop editor text is supported on Windows only.")
+    direct = _read_focused_edit_control_text()
+    if direct is not None:
+        return direct
+    _release_stuck_modifiers()
+    user32 = ctypes.windll.user32
     previous_clip = _clipboard_unicode_get()
     try:
         _clipboard_unicode_set(None)
-        default_send_hotkey("ctrl+a")
-        time.sleep(0.08)
-        default_send_hotkey("ctrl+c")
-        time.sleep(0.14)
-        copied = _clipboard_unicode_get() or ""
+        time.sleep(0.04)
+        default_send_hotkey_paced("ctrl+a")
+        time.sleep(0.10)
+        seq_before = int(user32.GetClipboardSequenceNumber())
+        default_send_hotkey_paced("ctrl+c")
+        copied = ""
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            if int(user32.GetClipboardSequenceNumber()) != seq_before:
+                candidate = _clipboard_unicode_get() or ""
+                if candidate:
+                    copied = candidate
+                    break
+            time.sleep(0.025)
+        if not copied:
+            copied = _clipboard_unicode_get() or ""
         default_send_virtual_key("right")
         return copied
     finally:
@@ -644,7 +915,7 @@ class WindowsInputController:
         ),
         text_sender: Callable[[str], int] = default_send_unicode_text_paced,
         key_sender: Callable[[str], int] = default_send_virtual_key,
-        hotkey_sender: Callable[[str], int] = default_send_hotkey,
+        hotkey_sender: Callable[[str], int] = default_send_hotkey_paced,
         mouse_sender: Callable[[int, int, str], int] = default_send_mouse_click,
         text_reader: Callable[[], str] = default_read_foreground_text,
         screen_bounds_getter: Callable[[], tuple[int, int, int, int]] = default_get_screen_bounds,
@@ -687,7 +958,15 @@ class WindowsInputController:
             raise InterruptedError("Desktop typing cancelled.")
         initial = self._verify_foreground_target(entry)
         typed_chars = 0
-        for idx in range(0, len(clean_text), self._chunk_size):
+        use_clipboard = (
+            self._send_text is default_send_unicode_text_paced
+            and self._send_hotkey in (default_send_hotkey, default_send_hotkey_paced)
+            and not initial.is_password_focused
+            and not initial.is_elevated
+            and _clipboard_is_text_only_or_empty()
+        )
+        paste_step = max(self._chunk_size, 180) if use_clipboard else self._chunk_size
+        for idx in range(0, len(clean_text), paste_step):
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("Desktop typing cancelled.")
             current = self._verify_foreground_target(entry)
@@ -696,10 +975,13 @@ class WindowsInputController:
                     f"Foreground window focus changed while typing into {entry.display_name}; "
                     "stopped immediately."
                 )
-            chunk = clean_text[idx : idx + self._chunk_size]
-            self._send_text(chunk)
+            chunk = clean_text[idx : idx + paste_step]
+            if use_clipboard:
+                default_paste_unicode_text(chunk)
+            else:
+                self._send_text(chunk)
             typed_chars += len(chunk)
-            if self._chunk_delay > 0 and idx + self._chunk_size < len(clean_text):
+            if self._chunk_delay > 0 and idx + paste_step < len(clean_text):
                 if cancel_event is not None:
                     if cancel_event.wait(timeout=self._chunk_delay):
                         raise InterruptedError("Desktop typing cancelled.")
@@ -707,11 +989,17 @@ class WindowsInputController:
                     time.sleep(self._chunk_delay)
 
         logger.info("Typed %d characters into approved app=%s", typed_chars, entry.key)
+        post_check = self._verify_foreground_target(entry)
+        if post_check.hwnd != initial.hwnd:
+            raise AutomationError(
+                f"Focus changed immediately after typing into {entry.display_name}."
+            )
         return {
             "app_key": entry.key,
             "display_name": entry.display_name,
             "chars_typed": typed_chars,
             "window_title": initial.title,
+            "verified_focus": True,
             "message": f"Typed {typed_chars} characters into {entry.display_name}.",
         }
 

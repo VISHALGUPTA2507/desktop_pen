@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import UTC, datetime
 
-from nexa.core.exceptions import StorageError
+from nexa.core.exceptions import StorageError, ValidationError
 from nexa.security.validators import sanitize_audit_text
 from nexa.storage.db import DatabaseManager
 from nexa.storage.models import (
@@ -19,6 +20,22 @@ from nexa.storage.models import (
 
 UNSET = object()
 _UNSET = UNSET
+MAX_CONVERSATION_TITLE_LEN = 120
+_CONVERSATION_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def sanitize_conversation_title(title: str) -> str:
+    """Validate and sanitize a conversation title up to 120 characters."""
+    if not isinstance(title, str) or "\x00" in title:
+        raise ValidationError("Conversation title must be valid text.")
+    cleaned = " ".join(_CONVERSATION_CTRL_RE.sub(" ", title).split())
+    if not cleaned:
+        raise ValidationError("Conversation title cannot be empty.")
+    if len(cleaned) > MAX_CONVERSATION_TITLE_LEN:
+        raise ValidationError(
+            f"Conversation title exceeds maximum length of {MAX_CONVERSATION_TITLE_LEN} characters."
+        )
+    return cleaned
 
 
 def _utc_now_iso() -> str:
@@ -110,14 +127,14 @@ class ConversationRepository:
         except sqlite3.Error as exc:
             raise StorageError(f"Failed to load conversation {conversation_id}: {exc}") from exc
 
-    def rename_conversation(self, conversation_id: int, title: str) -> None:
-        """Update a conversation's title and updated_at timestamp."""
-        clean_title = title.strip() or "New Chat"
+    def rename_conversation(self, conversation_id: int, title: str) -> ConversationRecord:
+        """Sanitize title (<=120 chars), update conversation, and return updated record."""
+        clean_title = sanitize_conversation_title(title)
         now = _utc_now_iso()
         try:
             with self._db.connection() as conn:
                 with conn:
-                    conn.execute(
+                    cursor = conn.execute(
                         """
                         UPDATE conversations
                         SET title = ?, updated_at = ?
@@ -125,8 +142,76 @@ class ConversationRepository:
                         """,
                         (clean_title, now, conversation_id),
                     )
+                    if cursor.rowcount != 1:
+                        raise ValidationError(f"Conversation #{conversation_id} was not found.")
+                    row = conn.execute(
+                        """
+                        SELECT id, title, model_name, created_at, updated_at
+                        FROM conversations
+                        WHERE id = ?
+                        """,
+                        (conversation_id,),
+                    ).fetchone()
+            assert row is not None
+            return ConversationRecord(
+                id=int(row["id"]),
+                title=str(row["title"]),
+                model_name=str(row["model_name"]),
+                created_at=str(row["created_at"]),
+                updated_at=str(row["updated_at"]),
+            )
         except sqlite3.Error as exc:
             raise StorageError(f"Failed to rename conversation {conversation_id}: {exc}") from exc
+
+    def search_conversations(
+        self,
+        query: str,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ConversationRecord]:
+        """Search conversations across titles and messages with escaped LIKE wildcards."""
+        if not isinstance(query, str) or "\x00" in query:
+            raise ValidationError("Conversation search query must be valid text.")
+        bounded_limit = max(1, min(200, int(limit)))
+        bounded_offset = max(0, int(offset))
+        cleaned = " ".join(_CONVERSATION_CTRL_RE.sub(" ", query).split())
+        if not cleaned:
+            return self.list_conversations(limit=bounded_limit, offset=bounded_offset)
+        if len(cleaned) > 160:
+            raise ValidationError("Conversation search query exceeds maximum length of 160 chars.")
+
+        pattern = f"%{_escape_like(cleaned)}%"
+        try:
+            with self._db.connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT c.id, c.title, c.model_name, c.created_at, c.updated_at
+                    FROM conversations c
+                    WHERE c.title LIKE ? ESCAPE '\\'
+                       OR EXISTS (
+                           SELECT 1
+                           FROM messages m
+                           WHERE m.conversation_id = c.id
+                             AND m.content LIKE ? ESCAPE '\\'
+                       )
+                    ORDER BY c.updated_at DESC, c.id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (pattern, pattern, bounded_limit, bounded_offset),
+                ).fetchall()
+            return [
+                ConversationRecord(
+                    id=int(row["id"]),
+                    title=str(row["title"]),
+                    model_name=str(row["model_name"]),
+                    created_at=str(row["created_at"]),
+                    updated_at=str(row["updated_at"]),
+                )
+                for row in rows
+            ]
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to search conversations: {exc}") from exc
 
     def delete_conversation(self, conversation_id: int) -> None:
         """Delete a conversation and cascade-delete its messages."""
@@ -302,28 +387,45 @@ class AuditLogRepository:
         except sqlite3.Error as exc:
             raise StorageError(f"Failed to write audit log '{action_id}': {exc}") from exc
 
-    def list_recent(self, limit: int = 50, offset: int = 0) -> list[AuditLogRecord]:
-        """Return bounded audit log entries ordered newest first."""
+    def list_recent(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        *,
+        status_filter: str | None = None,
+    ) -> list[AuditLogRecord]:
+        """Return bounded audit log entries ordered newest first with optional filter."""
+        bounded_limit = max(1, min(200, int(limit)))
+        bounded_offset = max(0, int(offset))
+        normalized_filter = (status_filter or "all").strip().lower()
+        filter_clauses = {
+            "all": "",
+            "success": "WHERE execution_status = 'success'",
+            "denied_blocked": "WHERE approval_status IN ('denied', 'blocked')",
+            "failed": "WHERE execution_status IN ('failed', 'timeout')",
+        }
+        if normalized_filter not in filter_clauses:
+            raise ValidationError(f"Unsupported audit status filter '{status_filter}'.")
+        where_sql = filter_clauses[normalized_filter]
+        sql = f"""
+            SELECT
+                id,
+                action_id,
+                action_name,
+                target,
+                permission_tier,
+                approval_status,
+                execution_status,
+                timestamp,
+                error_details
+            FROM action_audit_logs
+            {where_sql}
+            ORDER BY id DESC
+            LIMIT ? OFFSET ?
+        """
         try:
             with self._db.connection() as conn:
-                rows = conn.execute(
-                    """
-                    SELECT
-                        id,
-                        action_id,
-                        action_name,
-                        target,
-                        permission_tier,
-                        approval_status,
-                        execution_status,
-                        timestamp,
-                        error_details
-                    FROM action_audit_logs
-                    ORDER BY id DESC
-                    LIMIT ? OFFSET ?
-                    """,
-                    (limit, offset),
-                ).fetchall()
+                rows = conn.execute(sql, (bounded_limit, bounded_offset)).fetchall()
             return [self._row_to_audit_record(row) for row in rows]
         except sqlite3.Error as exc:
             raise StorageError(f"Failed to list audit logs: {exc}") from exc

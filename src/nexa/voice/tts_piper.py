@@ -72,7 +72,12 @@ class PiperTTS:
             if self._loaded_name != clean:
                 self.unload()
 
-    def load(self, voice_name: str | None = None) -> None:
+    def load(
+        self,
+        voice_name: str | None = None,
+        *,
+        allow_download: bool = True,
+    ) -> None:
         """Lazily load the target validated Piper voice onto CPU."""
         target_voice = validate_tts_voice_name(voice_name or self._current_voice_name)
         with self._lock:
@@ -84,6 +89,8 @@ class PiperTTS:
             json_path = resolve_model_path(self._models_root, "tts", f"{target_voice}.onnx.json")
 
             if not onnx_path.exists() or not json_path.exists():
+                if not allow_download:
+                    raise SynthesisError(f"Piper voice '{target_voice}' is not installed locally.")
                 self._download_voice_files(target_voice, tts_dir)
 
             loader = self._voice_loader
@@ -145,6 +152,7 @@ class PiperTTS:
         voice: str | None = None,
         speed: float = 1.0,
         cancel_event: threading.Event | None = None,
+        allow_download: bool = True,
     ) -> AudioSynthesisResult:
         """Synthesize text into mono Int16 PCM bytes on CPU."""
         clean = text.strip()
@@ -156,7 +164,7 @@ class PiperTTS:
         target_voice = validate_tts_voice_name(voice or self._current_voice_name)
         with self._lock:
             if self._loaded_voice is None or self._loaded_name != target_voice:
-                self.load(target_voice)
+                self.load(target_voice, allow_download=allow_download)
             loaded = self._loaded_voice
 
         clamped_speed = max(0.6, min(1.6, float(speed)))

@@ -376,14 +376,14 @@ def test_paced_unicode_sender_emits_individual_character_batches(monkeypatch: ob
         batches.append([(int(ev.type), int(ev.ki.wScan), int(ev.ki.dwFlags)) for ev in events])
         return len(events)
 
+    monkeypatch.setattr(ic, "_release_stuck_modifiers", lambda: None)  # type: ignore[attr-defined]
     monkeypatch.setattr(ic, "_send_input_array", _fake_send)  # type: ignore[attr-defined]
     sent = ic.default_send_unicode_text_paced("Ab", char_delay_seconds=0.0, key_hold_seconds=0.0)
     assert sent == 4
+    # Each character must emit KEYDOWN+KEYUP atomically in one SendInput call to prevent key-repeat.
     assert batches == [
-        [(1, ord("A"), 0x0004)],
-        [(1, ord("A"), 0x0006)],
-        [(1, ord("b"), 0x0004)],
-        [(1, ord("b"), 0x0006)],
+        [(1, ord("A"), 0x0004), (1, ord("A"), 0x0006)],
+        [(1, ord("b"), 0x0004), (1, ord("b"), 0x0006)],
     ]
 
 

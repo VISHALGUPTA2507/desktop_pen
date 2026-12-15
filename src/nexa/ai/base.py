@@ -46,6 +46,7 @@ class AIHealthStatus:
     model_ready: bool
     message: str
     version: str | None = None
+    available_models: tuple[str, ...] = ()
 
 
 @runtime_checkable

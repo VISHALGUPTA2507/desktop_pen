@@ -98,6 +98,12 @@ class NotepadNoteComposer:
         self._browser = browser_service
         self._now_provider = now_provider or (lambda: datetime.now(resolve_timezone(None)))
 
+    def set_active_model(self, model_name: str) -> None:
+        """Update the local AI model identifier used for note topic generation."""
+        from dataclasses import replace
+
+        self._ai_config = replace(self._ai_config, model=model_name)
+
     def compose_lines(
         self,
         items: tuple[str, ...],

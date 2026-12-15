@@ -216,6 +216,13 @@ class SafeBrowserService:
         self._custom_transport = transport
         self._dns_resolver = dns_resolver
 
+    def set_active_model(self, model_name: str) -> None:
+        """Update the local AI model identifier used for webpage summarization."""
+        if self._ai_config is not None:
+            from dataclasses import replace
+
+            self._ai_config = replace(self._ai_config, model=model_name)
+
     def _create_client(self) -> httpx.Client:
         """Build an isolated httpx.Client with strict TLS, timeouts, and IP-pinned TCP."""
         if self._custom_transport is not None:
@@ -314,49 +321,52 @@ class SafeBrowserService:
         preferred_browser: str | None = None,
     ) -> bool:
         """Open a validated public HTTPS URL in the requested browser or OS default."""
+        opener_note: str | None = None
         if preferred_browser == "chrome" and self._browser_opener is webbrowser.open_new_tab:
             chrome_entry = default_allowed_apps().get("chrome")
-            if chrome_entry is not None:
-                chrome_exe = default_resolve_executable(chrome_entry)
-                if chrome_exe is not None:
-                    creationflags = (
-                        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                        if sys.platform == "win32"
-                        else 0
-                    )
-                    had_window = any(
-                        w.process_name.lower() in _PROCESS_NAMES_BY_APP_KEY.get("chrome", ())
-                        for w in default_enumerate_windows()
-                    )
-                    subprocess.Popen(
-                        [str(chrome_exe), safe_url],
-                        shell=False,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=creationflags,
-                    )
-                    if not had_window:
-                        deadline = time.monotonic() + 1.5
-                        opened_win = False
-                        while time.monotonic() < deadline:
-                            if any(
-                                w.process_name.lower()
-                                in _PROCESS_NAMES_BY_APP_KEY.get("chrome", ())
-                                for w in default_enumerate_windows()
-                            ):
-                                opened_win = True
-                                break
-                            time.sleep(0.08)
-                        if not opened_win:
-                            subprocess.Popen(
-                                [str(chrome_exe), "--profile-directory=Default", safe_url],
-                                shell=False,
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                creationflags=creationflags,
-                            )
-                    return True
-        return bool(self._browser_opener(safe_url))
+            chrome_exe = default_resolve_executable(chrome_entry) if chrome_entry else None
+            if chrome_exe is not None:
+                creationflags = (
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    if sys.platform == "win32"
+                    else 0
+                )
+                had_window = any(
+                    w.process_name.lower() in _PROCESS_NAMES_BY_APP_KEY.get("chrome", ())
+                    for w in default_enumerate_windows()
+                )
+                subprocess.Popen(
+                    [str(chrome_exe), safe_url],
+                    shell=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
+                if not had_window:
+                    deadline = time.monotonic() + 1.5
+                    opened_win = False
+                    while time.monotonic() < deadline:
+                        if any(
+                            w.process_name.lower() in _PROCESS_NAMES_BY_APP_KEY.get("chrome", ())
+                            for w in default_enumerate_windows()
+                        ):
+                            opened_win = True
+                            break
+                        time.sleep(0.08)
+                    if not opened_win:
+                        subprocess.Popen(
+                            [str(chrome_exe), "--profile-directory=Default", safe_url],
+                            shell=False,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            creationflags=creationflags,
+                        )
+                return True
+            opener_note = "Google Chrome is not installed; opened in default browser instead."
+        opened = bool(self._browser_opener(safe_url))
+        if opened and opener_note:
+            logger.info(opener_note)
+        return opened
 
     def open_website(
         self,
@@ -393,13 +403,27 @@ class SafeBrowserService:
         query: str,
         *,
         preferred_browser: str | None = None,
+        site: str | None = None,
+        is_online: bool | None = None,
     ) -> dict[str, object]:
         """Validate search query and launch an HTTPS web search in browser."""
         clean_query = " ".join(query.strip().split())
         if not clean_query or "\x00" in clean_query:
             raise ActionValidationError("Web search query cannot be empty.")
+        if is_online is False:
+            raise AutomationError(
+                "Cannot perform an online web search while internet is offline. "
+                "Local AI chat remains available."
+            )
 
-        search_url = f"https://www.google.com/search?q={quote_plus(clean_query)}"
+        clean_site = (site or "").strip().lower()
+        if clean_site == "youtube":
+            search_url = f"https://www.youtube.com/results?search_query={quote_plus(clean_query)}"
+            engine_label = "YouTube"
+        else:
+            search_url = f"https://www.google.com/search?q={quote_plus(clean_query)}"
+            engine_label = "the web"
+
         opened = self._launch_browser_url(search_url, preferred_browser=preferred_browser)
         if not opened:
             raise AutomationError("Browser declined to open web search.")
@@ -409,7 +433,9 @@ class SafeBrowserService:
             "query": clean_query,
             "url": search_url,
             "browser": preferred_browser or "default",
-            "message": f"Searched the web for '{clean_query}' in {browser_label} ({search_url}).",
+            "message": (
+                f"Searched {engine_label} for '{clean_query}' in {browser_label} ({search_url})."
+            ),
         }
 
     def read_webpage(
@@ -546,7 +572,9 @@ class SafeBrowserService:
         if not summary:
             summary = "Could not generate a summary from the extracted text."
 
-        final_msg = f"Summary of {title or source_url} ({source_url}):\n\n{summary}"
+        final_msg = (
+            f"Online webpage summary from {source_url} ({title or source_url}):\n\n{summary}"
+        )
         return {
             **page,
             "summary": summary,

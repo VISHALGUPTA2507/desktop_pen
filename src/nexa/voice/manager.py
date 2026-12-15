@@ -8,9 +8,15 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from nexa.core.config import VoiceConfig
-from nexa.core.exceptions import SynthesisError, TranscriptionError, VoiceError
+from nexa.core.exceptions import (
+    PermissionDeniedError,
+    SynthesisError,
+    TranscriptionError,
+    VoiceError,
+)
 from nexa.security.permissions import CapabilityTier, PermissionGate
 from nexa.voice.audio_capture import SoundDeviceCapture, is_silence
 from nexa.voice.audio_playback import SoundDevicePlayer
@@ -40,6 +46,34 @@ def _is_qt_gui_thread() -> bool:
         return False
     app = app_cls.instance()
     return app is not None and qthread_cls.currentThread() == app.thread()
+
+
+_USE_CURRENT_DEVICE = object()
+
+
+@dataclass(frozen=True, slots=True)
+class MicDiagnosticResult:
+    """Outcome of a bounded explicit microphone hardware self-test (in-memory only)."""
+
+    ok: bool
+    cancelled: bool
+    peak_rms: float
+    mean_rms: float
+    duration_seconds: float
+    device_name: str
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class SpeakerDiagnosticResult:
+    """Outcome of an explicit local TTS speaker playback self-test."""
+
+    ok: bool
+    cancelled: bool
+    engine: str
+    muted: bool
+    duration_seconds: float
+    message: str
 
 
 class VoiceManager:
@@ -393,3 +427,304 @@ class VoiceManager:
             return None
         except TranscriptionError as exc:
             return str(exc)
+
+    def run_microphone_test(
+        self,
+        *,
+        explicit_user_action: bool,
+        duration_seconds: float = 2.0,
+        device_index: int | None | object = _USE_CURRENT_DEVICE,
+        on_level: Callable[[float], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> MicDiagnosticResult:
+        """Capture a short bounded microphone sample without saving audio to disk."""
+        self._gate.check(
+            "test_microphone",
+            CapabilityTier.VOICE_INPUT,
+            explicit_user_action=explicit_user_action,
+        )
+
+        clamped_duration = max(0.2, min(4.0, float(duration_seconds)))
+        self.stop_speaking(wait=not _is_qt_gui_thread())
+
+        target_index = (
+            self._input_device_index if device_index is _USE_CURRENT_DEVICE else device_index
+        )
+
+        devices = self._capture.list_input_devices()
+        if not devices:
+            return MicDiagnosticResult(
+                ok=False,
+                cancelled=False,
+                peak_rms=0.0,
+                mean_rms=0.0,
+                duration_seconds=0.0,
+                device_name="none",
+                message="No microphone input devices were detected on this system.",
+            )
+
+        selected_name = devices[0].name
+        for dev in devices:
+            if target_index is not None and dev.index == target_index:
+                selected_name = dev.name
+                break
+
+        with self._lock:
+            if self._is_recording:
+                raise VoiceError("Microphone is already active.")
+            if cancel_event is not None and cancel_event.is_set():
+                return MicDiagnosticResult(
+                    ok=False,
+                    cancelled=True,
+                    peak_rms=0.0,
+                    mean_rms=0.0,
+                    duration_seconds=0.0,
+                    device_name=selected_name,
+                    message="Microphone test cancelled.",
+                )
+            start_kwargs: dict[str, object] = {
+                "device_index": target_index,  # type: ignore[dict-item]
+                "sample_rate": self._config.sample_rate,
+                "on_level": on_level,
+            }
+            self._capture.start(**start_kwargs)  # type: ignore[arg-type]
+            self._is_recording = True
+            self._last_used_monotonic = time.monotonic()
+
+        cancelled = False
+        recorded: RecordedAudio | None = None
+        try:
+            deadline = time.monotonic() + clamped_duration
+            while time.monotonic() < deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                with self._lock:
+                    if not self._is_recording:
+                        cancelled = True
+                        break
+                remaining = max(0.01, min(0.05, deadline - time.monotonic()))
+                if cancel_event is not None:
+                    if cancel_event.wait(remaining):
+                        cancelled = True
+                        break
+                else:
+                    time.sleep(remaining)
+        finally:
+            if cancelled or (cancel_event is not None and cancel_event.is_set()):
+                cancelled = True
+                self.cancel_recording()
+            else:
+                recorded = self.stop_recording()
+
+        if cancelled or recorded is None:
+            return MicDiagnosticResult(
+                ok=False,
+                cancelled=True,
+                peak_rms=0.0,
+                mean_rms=0.0,
+                duration_seconds=0.0,
+                device_name=selected_name,
+                message="Microphone test cancelled.",
+            )
+
+        peak_rms = round(float(recorded.peak_rms), 1)
+        mean_rms = round(float(recorded.mean_rms), 1)
+        actual_duration = round(float(recorded.duration_seconds), 2)
+        if actual_duration <= 0.0:
+            return MicDiagnosticResult(
+                ok=False,
+                cancelled=False,
+                peak_rms=peak_rms,
+                mean_rms=mean_rms,
+                duration_seconds=actual_duration,
+                device_name=selected_name,
+                message=f"Microphone '{selected_name}' returned no audio frames.",
+            )
+        quiet_floor = max(25.0, float(self._config.silence_rms_threshold) * 0.1)
+        if peak_rms < quiet_floor:
+            msg = (
+                f"Mic '{selected_name}' captured {actual_duration:.1f}s (Peak RMS {peak_rms:.0f} — "
+                "very quiet or muted)."
+            )
+        else:
+            msg = (
+                f"Mic '{selected_name}' captured {actual_duration:.1f}s cleanly "
+                f"(Peak RMS {peak_rms:.0f}, Mean RMS {mean_rms:.0f})."
+            )
+        return MicDiagnosticResult(
+            ok=True,
+            cancelled=False,
+            peak_rms=peak_rms,
+            mean_rms=mean_rms,
+            duration_seconds=actual_duration,
+            device_name=selected_name,
+            message=msg,
+        )
+
+    def run_speaker_test(
+        self,
+        *,
+        explicit_user_action: bool,
+        text: str = "NEXA local speaker test.",
+        tts_voice: str | None = None,
+        speech_speed: float | None = None,
+        respect_mute: bool = True,
+        allow_fallback: bool = False,
+        cancel_event: threading.Event | None = None,
+    ) -> SpeakerDiagnosticResult:
+        """Synthesize and start playback of a short test phrase honestly reporting outcome."""
+        if not explicit_user_action:
+            raise PermissionDeniedError("Speaker self-test requires explicit user action.")
+
+        with self._lock:
+            if self._is_recording:
+                raise VoiceError("Cannot test speaker while microphone recording is active.")
+            if respect_mute and self._muted:
+                return SpeakerDiagnosticResult(
+                    ok=False,
+                    cancelled=False,
+                    engine="none",
+                    muted=True,
+                    duration_seconds=0.0,
+                    message=(
+                        "Spoken responses are muted (Speak OFF). "
+                        "Enable spoken responses to run speaker playback."
+                    ),
+                )
+            speed = (
+                max(0.6, min(1.6, float(speech_speed)))
+                if speech_speed is not None
+                else self._speech_speed
+            )
+
+        local_cancel = cancel_event or threading.Event()
+        if local_cancel.is_set():
+            return SpeakerDiagnosticResult(
+                ok=False,
+                cancelled=True,
+                engine="none",
+                muted=False,
+                duration_seconds=0.0,
+                message="Speaker test cancelled.",
+            )
+
+        self.stop_speaking(wait=not _is_qt_gui_thread())
+        with self._lock:
+            self._speech_generation += 1
+            generation = self._speech_generation
+            self._speech_cancel = local_cancel
+            self._is_speaking = True
+
+        engine_name = getattr(self._tts, "engine_name", "tts")
+        started_monotonic = time.monotonic()
+        try:
+            synth_kwargs: dict[str, object] = {
+                "speed": speed,
+                "cancel_event": local_cancel,
+            }
+            if isinstance(self._tts, PiperTTS):
+                synth_kwargs["allow_download"] = False
+                if tts_voice:
+                    synth_kwargs["voice"] = tts_voice
+            elif tts_voice and hasattr(self._tts, "set_voice"):
+                self._tts.set_voice(tts_voice)
+
+            try:
+                audio = self._tts.synthesize(text, **synth_kwargs)  # type: ignore[arg-type]
+            except SynthesisError as primary_exc:
+                if not allow_fallback:
+                    return SpeakerDiagnosticResult(
+                        ok=False,
+                        cancelled=local_cancel.is_set(),
+                        engine=engine_name,
+                        muted=False,
+                        duration_seconds=0.0,
+                        message=f"TTS voice unavailable: {primary_exc}",
+                    )
+                engine_name = getattr(self._fallback_tts, "engine_name", "fallback")
+                try:
+                    audio = self._fallback_tts.synthesize(
+                        text,
+                        speed=speed,
+                        cancel_event=local_cancel,
+                    )
+                except SynthesisError as fallback_exc:
+                    return SpeakerDiagnosticResult(
+                        ok=False,
+                        cancelled=local_cancel.is_set(),
+                        engine=engine_name,
+                        muted=False,
+                        duration_seconds=0.0,
+                        message=f"TTS unavailable: {fallback_exc}",
+                    )
+
+            if local_cancel.is_set():
+                return SpeakerDiagnosticResult(
+                    ok=False,
+                    cancelled=True,
+                    engine=engine_name,
+                    muted=False,
+                    duration_seconds=0.0,
+                    message="Speaker test cancelled.",
+                )
+
+            if len(audio.pcm_int16) < 2:
+                return SpeakerDiagnosticResult(
+                    ok=False,
+                    cancelled=False,
+                    engine=engine_name,
+                    muted=False,
+                    duration_seconds=0.0,
+                    message="TTS synthesis produced empty audio.",
+                )
+
+            with self._audio_io_lock:
+                if local_cancel.is_set() or self.is_recording:
+                    return SpeakerDiagnosticResult(
+                        ok=False,
+                        cancelled=True,
+                        engine=engine_name,
+                        muted=False,
+                        duration_seconds=0.0,
+                        message="Speaker test cancelled.",
+                    )
+                try:
+                    self._player.play_pcm(audio, cancel_event=local_cancel)
+                except SynthesisError as play_exc:
+                    return SpeakerDiagnosticResult(
+                        ok=False,
+                        cancelled=False,
+                        engine=engine_name,
+                        muted=False,
+                        duration_seconds=0.0,
+                        message=f"Speaker output error: {play_exc}",
+                    )
+
+            self._last_used_monotonic = time.monotonic()
+            if local_cancel.is_set():
+                return SpeakerDiagnosticResult(
+                    ok=False,
+                    cancelled=True,
+                    engine=engine_name,
+                    muted=False,
+                    duration_seconds=round(time.monotonic() - started_monotonic, 2),
+                    message="Speaker test cancelled.",
+                )
+
+            elapsed = round(time.monotonic() - started_monotonic, 2)
+            return SpeakerDiagnosticResult(
+                ok=True,
+                cancelled=False,
+                engine=engine_name,
+                muted=False,
+                duration_seconds=elapsed,
+                message=(
+                    f"Playback finished via {engine_name} TTS ({elapsed:.1f}s). "
+                    "Confirm you heard the test phrase from your speakers."
+                ),
+            )
+        finally:
+            with self._lock:
+                if self._speech_generation == generation:
+                    self._is_speaking = False

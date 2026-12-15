@@ -16,8 +16,9 @@ from pathlib import Path
 
 import psutil
 
+from nexa.automation.app_discovery import AppDiscoveryService
 from nexa.core.config import AppAllowlistEntry
-from nexa.core.exceptions import AutomationError
+from nexa.core.exceptions import AutomationError, PermissionDeniedError, ValidationError
 from nexa.security.validators import validate_allowed_app
 
 logger = logging.getLogger(__name__)
@@ -234,6 +235,8 @@ class WindowsAppController:
         window_focuser: Callable[[int], bool] = default_focus_window,
         window_closer: Callable[[int], bool] = default_post_wm_close,
         verify_chrome_launch: bool | None = None,
+        discovery_service: AppDiscoveryService | None = None,
+        enable_discovery: bool | None = None,
     ) -> None:
         self._allowed_apps = allowed_apps
         self._resolve_executable = executable_resolver
@@ -247,12 +250,108 @@ class WindowsAppController:
             if verify_chrome_launch is None
             else verify_chrome_launch
         )
+        self._discovery_enabled = (
+            (executable_resolver is default_resolve_executable)
+            if enable_discovery is None
+            else enable_discovery
+        )
+        if discovery_service is not None:
+            self._discovery: AppDiscoveryService | None = discovery_service
+        elif self._discovery_enabled:
+            self._discovery = AppDiscoveryService(
+                allowed_apps,
+                core_exe_resolver=executable_resolver,
+            )
+        else:
+            self._discovery = None
+
+    @property
+    def discovery_service(self) -> AppDiscoveryService | None:
+        """Return the Windows app discovery catalogue service, if enabled."""
+        return self._discovery
+
+    def discover_apps(
+        self, query: str | None = None, *, refresh: bool = False
+    ) -> dict[str, object]:
+        """List discovered installed Windows applications without executing anything."""
+        if self._discovery is None:
+            apps = [
+                {
+                    "app_key": entry.key,
+                    "display_name": entry.display_name,
+                    "category": "approved",
+                    "source": "allowlist",
+                    "available": self._resolve_executable(entry) is not None,
+                    "executable": entry.executable,
+                }
+                for entry in self._allowed_apps.values()
+            ]
+        else:
+            cat = self._discovery.discover(refresh=refresh)
+            clean_q = (query or "").strip().lower()
+            apps = []
+            for item in sorted(cat.values(), key=lambda a: a.display_name.lower()):
+                if not item.available:
+                    continue
+                if clean_q and not (
+                    clean_q in item.display_name.lower()
+                    or clean_q in item.category.lower()
+                    or any(clean_q in a.lower() for a in item.aliases)
+                ):
+                    continue
+                apps.append(
+                    {
+                        "app_key": item.app_key,
+                        "display_name": item.display_name,
+                        "category": item.category,
+                        "source": item.source,
+                        "available": item.available,
+                        "executable": str(item.executable_path or ""),
+                    }
+                )
+        preview = ", ".join(str(a["display_name"]) for a in apps[:12])
+        suffix = f" (+{len(apps) - 12} more)" if len(apps) > 12 else ""
+        msg = (
+            f"Discovered {len(apps)} available Windows app(s): {preview}{suffix}."
+            if apps
+            else "No matching installed applications were found."
+        )
+        return {"count": len(apps), "apps": apps, "message": msg}
+
+    def _resolve_entry_and_procs(self, app_name: str) -> tuple[AppAllowlistEntry, tuple[str, ...]]:
+        """Resolve an app from core allowlist or discovered Windows catalogue."""
+        try:
+            entry = validate_allowed_app(app_name, self._allowed_apps)
+            procs = _PROCESS_NAMES_BY_APP_KEY.get(entry.key, (Path(entry.executable).name.lower(),))
+            return entry, procs
+        except PermissionDeniedError as allowlist_err:
+            if self._discovery is None:
+                raise allowlist_err
+            exact, ambiguous = self._discovery.resolve_query(app_name)
+            if ambiguous:
+                names = ", ".join(a.display_name for a in ambiguous[:5])
+                raise ValidationError(
+                    f"Multiple applications match '{app_name}': {names}. Which one should I use?"
+                ) from allowlist_err
+            if exact is None:
+                raise AutomationError(
+                    f"Application '{app_name}' is not installed or unavailable on this PC."
+                ) from allowlist_err
+            if not exact.available:
+                raise AutomationError(
+                    f"{exact.display_name} is not installed or unavailable on this computer."
+                ) from allowlist_err
+            return exact.to_allowlist_entry(), exact.process_names
 
     def open_app(
-        self, app_name: str, *, cancel_event: threading.Event | None = None
+        self,
+        app_name: str,
+        *,
+        folder_path: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, object]:
-        """Launch an allowlisted desktop application using shell=False."""
-        entry = validate_allowed_app(app_name, self._allowed_apps)
+        """Launch an allowlisted or discovered Windows application using shell=False."""
+        entry, _procs = self._resolve_entry_and_procs(app_name)
         if cancel_event is not None and cancel_event.is_set():
             raise AutomationError("Application launch cancelled.")
 
@@ -262,12 +361,18 @@ class WindowsAppController:
                 f"{entry.display_name} ({entry.executable}) is not installed or unavailable."
             )
 
+        launch_args = tuple(entry.args)
+        if folder_path and entry.key == "explorer":
+            launch_args = (folder_path,)
+
         had_visible_window = False
         if entry.key == "chrome" and self._verify_chrome_launch:
-            had_visible_window = bool(self._match_windows_for_entry(entry, self._enum_windows()))
+            had_visible_window = bool(
+                self._match_windows_for_entry(entry, self._enum_windows(), _procs)
+            )
 
         try:
-            pid = self._spawn_process(exe_path, entry.args)
+            pid = self._spawn_process(exe_path, launch_args)
         except OSError as exc:
             raise AutomationError(f"Failed to launch {entry.display_name}: {exc}") from exc
 
@@ -289,14 +394,19 @@ class WindowsAppController:
                 )
             if visible:
                 self._focus_window(visible[0].hwnd)
+            else:
+                raise AutomationError(
+                    "Google Chrome process started but did not open a visible browser window."
+                )
 
-        logger.info("Launched allowlisted app key=%s pid=%s", entry.key, pid)
+        logger.info("Launched app key=%s pid=%s", entry.key, pid)
+        folder_note = f" at {folder_path}" if folder_path else ""
         return {
             "app_key": entry.key,
             "display_name": entry.display_name,
             "executable": str(exe_path),
             "pid": pid,
-            "message": f"Opened {entry.display_name}.",
+            "message": f"Opened {entry.display_name}{folder_note}.",
         }
 
     def _wait_for_app_window(
@@ -393,19 +503,18 @@ class WindowsAppController:
         }
 
     def is_app_running(self, app_name: str) -> bool:
-        """Return True if the allowlisted application currently has a running process or window."""
-        entry = validate_allowed_app(app_name, self._allowed_apps)
+        """Return True if the allowlisted or discovered application currently runs."""
+        entry, proc_names = self._resolve_entry_and_procs(app_name)
         windows = self._enum_windows()
-        if self._match_windows_for_entry(entry, windows):
+        if self._match_windows_for_entry(entry, windows, proc_names):
             return True
-        proc_names = _PROCESS_NAMES_BY_APP_KEY.get(entry.key, (entry.executable.lower(),))
         non_host = {name for name in proc_names if name != "applicationframehost.exe"}
         return any(name.lower() in non_host for name in self._enum_processes().values())
 
     def switch_app(self, app_name: str) -> dict[str, object]:
-        """Bring a running allowlisted application window to the foreground."""
-        entry = validate_allowed_app(app_name, self._allowed_apps)
-        windows = self._match_windows_for_entry(entry, self._enum_windows())
+        """Bring a running allowlisted or discovered application window to the foreground."""
+        entry, proc_names = self._resolve_entry_and_procs(app_name)
+        windows = self._match_windows_for_entry(entry, self._enum_windows(), proc_names)
         if not windows:
             raise AutomationError(f"{entry.display_name} does not have an open visible window.")
 
@@ -442,9 +551,9 @@ class WindowsAppController:
         wait_seconds: float = 3.0,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, object]:
-        """Ensure an allowlisted app has a visible window and bring it to foreground."""
-        entry = validate_allowed_app(app_name, self._allowed_apps)
-        windows = self._match_windows_for_entry(entry, self._enum_windows())
+        """Ensure an approved app has a visible window and bring it to foreground."""
+        entry, proc_names = self._resolve_entry_and_procs(app_name)
+        windows = self._match_windows_for_entry(entry, self._enum_windows(), proc_names)
         newly_launched = not bool(windows)
         if newly_launched:
             self.open_app(entry.key, cancel_event=cancel_event)
@@ -453,7 +562,7 @@ class WindowsAppController:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError(f"Cancelled waiting for {entry.display_name} window.")
                 time.sleep(0.05)
-                windows = self._match_windows_for_entry(entry, self._enum_windows())
+                windows = self._match_windows_for_entry(entry, self._enum_windows(), proc_names)
 
         if not windows:
             raise AutomationError(
@@ -473,8 +582,8 @@ class WindowsAppController:
 
     def close_app(self, app_name: str) -> dict[str, object]:
         """Request graceful close via WM_CLOSE without force-killing processes."""
-        entry = validate_allowed_app(app_name, self._allowed_apps)
-        windows = self._match_windows_for_entry(entry, self._enum_windows())
+        entry, proc_names = self._resolve_entry_and_procs(app_name)
+        windows = self._match_windows_for_entry(entry, self._enum_windows(), proc_names)
         if not windows:
             raise AutomationError(
                 f"{entry.display_name} is not running with an open window to close."
@@ -494,7 +603,7 @@ class WindowsAppController:
             "display_name": entry.display_name,
             "windows_signaled": closed_count,
             "message": (
-                f"Requested {entry.display_name} to close safely. "
+                f"Requested {entry.display_name} ({closed_count} window(s)) to close safely. "
                 "If there is unsaved work, Windows will ask you before closing."
             ),
         }
@@ -503,10 +612,13 @@ class WindowsAppController:
     def _match_windows_for_entry(
         entry: AppAllowlistEntry,
         windows: Sequence[WindowHandleInfo],
+        override_proc_names: tuple[str, ...] | None = None,
     ) -> list[WindowHandleInfo]:
-        """Match visible desktop windows belonging to an allowlisted app."""
-        proc_names = _PROCESS_NAMES_BY_APP_KEY.get(entry.key, (entry.executable.lower(),))
-        title_hints = _WINDOW_TITLE_HINTS_BY_APP_KEY.get(entry.key, ())
+        """Match visible desktop windows belonging to an allowlisted or discovered app."""
+        proc_names = override_proc_names or _PROCESS_NAMES_BY_APP_KEY.get(
+            entry.key, (Path(entry.executable).name.lower(),)
+        )
+        title_hints = _WINDOW_TITLE_HINTS_BY_APP_KEY.get(entry.key, (entry.display_name.lower(),))
         matches: list[WindowHandleInfo] = []
 
         for win in windows:

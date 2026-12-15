@@ -203,16 +203,35 @@ def default_tool_registry(default_timeout: float = 20.0) -> ToolRegistry:
         ToolSpec(
             name="open_app",
             description=(
-                "Open an approved app (chrome, vscode, notepad, calculator, or explorer)."
+                "Open a Windows desktop application (discovered from Start Menu or allowlist)."
             ),
             arguments=(
-                ToolArgumentSpec("app_name", ArgType.STR, True, "Approved application name."),
+                ToolArgumentSpec("app_name", ArgType.STR, True, "Application name or role."),
+                ToolArgumentSpec(
+                    "path",
+                    ArgType.STR,
+                    False,
+                    "Optional approved folder path (e.g., Desktop or Downloads).",
+                ),
             ),
             tier=ActionTier.SAFE,
             requires_confirmation=False,
             timeout_seconds=default_timeout,
             enabled=True,
             target_arg="app_name",
+        ),
+        ToolSpec(
+            name="discover_apps",
+            description="Discover installed Windows desktop applications on this PC.",
+            arguments=(
+                ToolArgumentSpec("query", ArgType.STR, False, "Optional app search keyword."),
+                ToolArgumentSpec("refresh", ArgType.BOOL, False, "Rescan Start Menu shortcuts."),
+            ),
+            tier=ActionTier.SAFE,
+            requires_confirmation=False,
+            timeout_seconds=default_timeout,
+            enabled=True,
+            target_arg="query",
         ),
         ToolSpec(
             name="list_running_apps",
@@ -285,6 +304,21 @@ def default_tool_registry(default_timeout: float = 20.0) -> ToolRegistry:
             target_arg="path",
         ),
         ToolSpec(
+            name="summarize_document",
+            description="Read and summarize an approved local text document (TXT, MD, CSV, JSON).",
+            arguments=(
+                ToolArgumentSpec("path", ArgType.STR, True, "Approved document path."),
+                ToolArgumentSpec(
+                    "focus", ArgType.STR, False, "Optional focus topic for the summary."
+                ),
+            ),
+            tier=ActionTier.SAFE,
+            requires_confirmation=False,
+            timeout_seconds=max(default_timeout, 45.0),
+            enabled=True,
+            target_arg="path",
+        ),
+        ToolSpec(
             name="get_system_stats",
             description="Read local CPU and RAM usage statistics.",
             arguments=(ToolArgumentSpec("metric", ArgType.STR, False, "cpu, ram, or all."),),
@@ -315,7 +349,25 @@ def default_tool_registry(default_timeout: float = 20.0) -> ToolRegistry:
         ),
         ToolSpec(
             name="get_wifi_status",
-            description="Check local Wi-Fi connection status.",
+            description="Check local Wi-Fi connection status and signal quality.",
+            arguments=(),
+            tier=ActionTier.SAFE,
+            requires_confirmation=False,
+            timeout_seconds=default_timeout,
+            enabled=True,
+        ),
+        ToolSpec(
+            name="get_internet_status",
+            description="Check whether the PC has active internet connectivity.",
+            arguments=(),
+            tier=ActionTier.SAFE,
+            requires_confirmation=False,
+            timeout_seconds=default_timeout,
+            enabled=True,
+        ),
+        ToolSpec(
+            name="get_os_info",
+            description="Report the local operating system version and hardware architecture.",
             arguments=(),
             tier=ActionTier.SAFE,
             requires_confirmation=False,
@@ -344,6 +396,9 @@ def default_tool_registry(default_timeout: float = 20.0) -> ToolRegistry:
                 ToolArgumentSpec("query", ArgType.STR, True, "Search query text."),
                 ToolArgumentSpec(
                     "preferred_browser", ArgType.STR, False, "Optional approved browser."
+                ),
+                ToolArgumentSpec(
+                    "site", ArgType.STR, False, "Optional search site (google or youtube)."
                 ),
             ),
             tier=ActionTier.SAFE,
@@ -702,6 +757,27 @@ def default_tool_registry(default_timeout: float = 20.0) -> ToolRegistry:
             target_arg="source_path",
         ),
         ToolSpec(
+            name="export_chat",
+            description=(
+                "Export a conversation transcript to an approved .md or .txt file "
+                "after explicit confirmation."
+            ),
+            arguments=(
+                ToolArgumentSpec(
+                    "path", ArgType.STR, True, "Destination .md or .txt path in approved roots."
+                ),
+                ToolArgumentSpec(
+                    "conversation_id", ArgType.INT, False, "Optional conversation ID to export."
+                ),
+                ToolArgumentSpec("format", ArgType.STR, False, "Optional format: md or txt."),
+            ),
+            tier=ActionTier.CONFIRM,
+            requires_confirmation=True,
+            timeout_seconds=default_timeout,
+            enabled=True,
+            target_arg="path",
+        ),
+        ToolSpec(
             name="close_app",
             description="Close a running approved desktop application.",
             arguments=(ToolArgumentSpec("app_name", ArgType.STR, True, "Application name."),),
@@ -774,6 +850,12 @@ def default_tool_registry(default_timeout: float = 20.0) -> ToolRegistry:
                     ArgType.BOOL,
                     False,
                     "Open and focus approved app before typing.",
+                ),
+                ToolArgumentSpec(
+                    "save_path",
+                    ArgType.STR,
+                    False,
+                    "Optional approved file path (e.g. Desktop/note.txt) to save text.",
                 ),
             ),
             tier=ActionTier.CONFIRM,
@@ -881,12 +963,35 @@ def default_tool_registry(default_timeout: float = 20.0) -> ToolRegistry:
                     False,
                     "Fetch optional public HTTPS summary before local AI composition.",
                 ),
+                ToolArgumentSpec(
+                    "save_path",
+                    ArgType.STR,
+                    False,
+                    "Optional approved file path (e.g. Desktop/introduction.txt) to save.",
+                ),
             ),
             tier=ActionTier.CONFIRM,
             requires_confirmation=True,
             timeout_seconds=max(default_timeout, 40.0),
             enabled=True,
             target_arg="items",
+        ),
+        ToolSpec(
+            name="calculate_in_calculator",
+            description="Open Windows Calculator and compute a safe arithmetic expression.",
+            arguments=(
+                ToolArgumentSpec(
+                    "expression",
+                    ArgType.STR,
+                    True,
+                    "Arithmetic expression with numbers and +, -, *, /, ( ).",
+                ),
+            ),
+            tier=ActionTier.CONFIRM,
+            requires_confirmation=True,
+            timeout_seconds=default_timeout,
+            enabled=True,
+            target_arg="expression",
         ),
         ToolSpec(
             name="read_notepad",

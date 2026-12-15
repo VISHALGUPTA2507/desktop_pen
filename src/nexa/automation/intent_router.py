@@ -13,6 +13,9 @@ from typing import Any
 
 from nexa.ai.base import AIRequestOptions, ChatMessage
 from nexa.ai.manager import ProviderManager
+from nexa.automation.app_control import default_resolve_executable
+from nexa.automation.app_discovery import AppDiscoveryService
+from nexa.automation.coordinator import safe_eval_arithmetic
 from nexa.automation.fast_path import parse_fast_path
 from nexa.automation.models import ActionRequest, ActionTier, ApprovalStatus
 from nexa.automation.note_composer import parse_note_items
@@ -29,6 +32,7 @@ from nexa.security.validators import (
     validate_allowlisted_key,
     validate_approved_filesystem_path,
     validate_approved_input_app,
+    validate_export_file_path,
     validate_external_https_url,
     validate_mouse_coordinates,
     validate_safe_input_text,
@@ -44,6 +48,7 @@ _PATH_ACTIONS = frozenset(
     {
         "open_file",
         "read_document",
+        "summarize_document",
         "get_file_info",
         "create_folder",
         "rename_file",
@@ -181,6 +186,10 @@ def _has_explicit_memory_intent(user_text: str, intent: str) -> bool:
     return False
 
 
+class _AmbiguousAppError(ActionValidationError):
+    """Raised internally when a requested app matches multiple installed candidates."""
+
+
 class IntentKind(StrEnum):
     """High-level outcome of intent routing before any action executes."""
 
@@ -262,6 +271,7 @@ class IntentRouter:
         registry: ToolRegistry | None = None,
         *,
         min_confidence: float = _MIN_CONFIDENCE,
+        app_discovery: AppDiscoveryService | None = None,
     ) -> None:
         self._provider_manager = provider_manager
         self._ai_config = ai_config
@@ -269,6 +279,16 @@ class IntentRouter:
         self._permission_gate = permission_gate
         self._registry = registry or default_tool_registry(automation_config.action_timeout_seconds)
         self._min_confidence = min_confidence
+        self._app_discovery = app_discovery or AppDiscoveryService(
+            automation_config.allowed_apps,
+            core_exe_resolver=default_resolve_executable,
+        )
+
+    def set_active_model(self, model_name: str) -> None:
+        """Update the local Ollama model identifier used for intent fallback."""
+        from dataclasses import replace
+
+        self._ai_config = replace(self._ai_config, model=model_name)
 
     @property
     def registry(self) -> ToolRegistry:
@@ -421,6 +441,30 @@ class IntentRouter:
             messages,
             options,
             cancel_event=cancel_event,
+        )
+
+    def validate_proposed_action(
+        self,
+        action_name: str,
+        arguments: Mapping[str, Any],
+        *,
+        user_text: str = "",
+        source: str = "ui",
+        source_path: str = "ui_action",
+        user_confirmed: bool = False,
+    ) -> IntentRouteResult:
+        """Validate a structured action through schema, security, and PermissionGate."""
+        payload = {
+            "intent": action_name,
+            "arguments": dict(arguments),
+            "confidence": 1.0,
+        }
+        return self._validate_payload(
+            payload,
+            source=source,
+            source_path=source_path,
+            user_confirmed=user_confirmed,
+            user_text=user_text,
         )
 
     def _validate_payload(
@@ -578,6 +622,14 @@ class IntentRouter:
         # Step 3: Security validation on arguments (paths, apps, URLs, shell injection)
         try:
             validated_args = self._validate_security_args(spec, normalized_args)
+        except _AmbiguousAppError as amb:
+            return IntentRouteResult(
+                kind=IntentKind.CLARIFY,
+                source_path=source_path,
+                confidence=0.6,
+                clarification_question=str(amb),
+                message=str(amb),
+            )
         except (ValidationError, PermissionDeniedError, ActionValidationError) as exc:
             LOGGER.warning("Security validation rejected '%s': %s", intent, exc)
             return IntentRouteResult(
@@ -658,11 +710,39 @@ class IntentRouter:
                 _validate_command_safety(value)
 
         if spec.name in _APP_ACTIONS:
-            entry = validate_allowed_app(
-                str(validated["app_name"]),
-                self._automation_config.allowed_apps,
-            )
-            validated["app_name"] = entry.key
+            raw_app = str(validated["app_name"])
+            try:
+                entry = validate_allowed_app(
+                    raw_app,
+                    self._automation_config.allowed_apps,
+                )
+                validated["app_name"] = entry.key
+            except PermissionDeniedError as allowlist_err:
+                exact, ambiguous = self._app_discovery.resolve_query(raw_app)
+                if ambiguous:
+                    choices = ", ".join(a.display_name for a in ambiguous[:5])
+                    raise _AmbiguousAppError(
+                        f"Multiple installed apps match '{raw_app}': {choices}. "
+                        "Which one would you like?"
+                    ) from allowlist_err
+                if exact is None or not exact.available:
+                    raise PermissionDeniedError(
+                        f"Application '{raw_app}' is not installed or on the approved list."
+                    ) from allowlist_err
+                validated["app_name"] = exact.app_key
+
+            if spec.name == "open_app" and "path" in validated:
+                folder_cand = resolve_user_path_candidate(
+                    str(validated["path"]),
+                    self._automation_config.approved_roots,
+                )
+                folder_resolved = validate_approved_filesystem_path(
+                    folder_cand,
+                    self._automation_config.approved_roots,
+                )
+                if not folder_resolved.exists() or not folder_resolved.is_dir():
+                    raise ActionValidationError(f"Folder '{folder_resolved}' does not exist.")
+                validated["path"] = str(folder_resolved)
             return validated
 
         if spec.name in _URL_ACTIONS:
@@ -676,13 +756,19 @@ class IntentRouter:
                 validated["preferred_browser"] = browser
             return validated
 
-        if spec.name == "web_search" and "preferred_browser" in validated:
-            browser = str(validated["preferred_browser"]).strip().lower()
-            if browser != "chrome":
-                raise PermissionDeniedError(
-                    f"Browser '{browser}' is not supported for direct web search."
-                )
-            validated["preferred_browser"] = browser
+        if spec.name == "web_search":
+            if "preferred_browser" in validated:
+                browser = str(validated["preferred_browser"]).strip().lower()
+                if browser != "chrome":
+                    raise PermissionDeniedError(
+                        f"Browser '{browser}' is not supported for direct web search."
+                    )
+                validated["preferred_browser"] = browser
+            if "site" in validated:
+                site = str(validated["site"]).strip().lower()
+                if site not in {"google", "youtube"}:
+                    raise ActionValidationError("Web search site must be 'google' or 'youtube'.")
+                validated["site"] = site
             return validated
 
         if spec.name == "download_file":
@@ -705,6 +791,19 @@ class IntentRouter:
                     self._automation_config.approved_roots,
                 )
                 validated["directory"] = str(dir_resolved)
+            return validated
+
+        if spec.name == "export_chat":
+            req_fmt = str(validated["format"]) if "format" in validated else None
+            resolved_export, normalized_fmt = validate_export_file_path(
+                str(validated["path"]),
+                self._automation_config.approved_roots,
+                requested_format=req_fmt,
+            )
+            validated["path"] = str(resolved_export)
+            validated["format"] = normalized_fmt
+            if "conversation_id" in validated and int(validated["conversation_id"]) <= 0:
+                raise ActionValidationError("Conversation ID must be a positive integer.")
             return validated
 
         if spec.name in _PATH_ACTIONS:
@@ -823,6 +922,11 @@ class IntentRouter:
             validated["metric"] = metric
             return validated
 
+        if spec.name == "calculate_in_calculator":
+            compact, _ = safe_eval_arithmetic(str(validated["expression"]))
+            validated["expression"] = compact
+            return validated
+
         if spec.name in {
             "type_text",
             "press_key",
@@ -841,6 +945,14 @@ class IntentRouter:
                 self._automation_config.allowed_input_apps,
             )
             validated["app_name"] = entry.key
+
+            if "save_path" in validated and spec.name in {"type_text", "write_notepad_note"}:
+                resolved_save, _ = validate_export_file_path(
+                    str(validated["save_path"]),
+                    self._automation_config.approved_roots,
+                    requested_format="txt",
+                )
+                validated["save_path"] = str(resolved_save)
 
             if spec.name == "type_text":
                 validated["text"] = validate_safe_input_text(

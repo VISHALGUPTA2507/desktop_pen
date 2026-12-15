@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Slot
@@ -16,11 +17,12 @@ from nexa.automation.coordinator import AutomationCoordinator
 from nexa.automation.intent_router import IntentRouter
 from nexa.core.chat_controller import ChatController
 from nexa.core.config import AppConfig
-from nexa.core.exceptions import VoiceError
+from nexa.core.exceptions import NexaError, VoiceError
 from nexa.core.logging_setup import configure_logging
 from nexa.memory.service import MemoryService
 from nexa.reminders.scheduler import ReminderScheduler
 from nexa.reminders.service import ReminderService
+from nexa.security.owner_auth import OwnerAuthManager
 from nexa.security.permissions import PermissionGate
 from nexa.storage.db import DatabaseManager
 from nexa.storage.repositories import (
@@ -76,6 +78,7 @@ def build_controller(config: AppConfig) -> tuple[ChatController, DatabaseManager
         max_context_chars=config.ai.max_context_chars,
     )
     permission_gate = PermissionGate(allow_system_actions=False)
+    owner_auth = OwnerAuthManager(db_manager)
     memory_service = MemoryService(memory_repository, permission_gate=permission_gate)
     task_service = TaskService(task_repository, permission_gate=permission_gate)
     reminder_service = ReminderService(
@@ -98,6 +101,8 @@ def build_controller(config: AppConfig) -> tuple[ChatController, DatabaseManager
         memory_service=memory_service,
         task_service=task_service,
         reminder_service=reminder_service,
+        conversation_repository=repository,
+        owner_auth=owner_auth,
     )
     controller = ChatController(
         provider_manager=provider_manager,
@@ -107,6 +112,7 @@ def build_controller(config: AppConfig) -> tuple[ChatController, DatabaseManager
         intent_router=intent_router,
         automation_coordinator=automation_coordinator,
         memory_service=memory_service,
+        owner_auth=owner_auth,
     )
     return controller, db_manager
 
@@ -138,6 +144,11 @@ class DesktopApplicationSession(QObject):
 
         self.settings_store = CompanionSettingsStore(config.data_dir / "companion.ini")
         self.settings = self.settings_store.load()
+        if self.settings.ai_model and self.settings.ai_model != controller.active_model:
+            try:
+                controller.set_active_model(self.settings.ai_model, require_installed=False)
+            except NexaError:
+                logger.warning("Ignoring invalid persisted AI model; keeping configured default.")
 
         self.voice_manager = voice_manager or VoiceManager(config.voice)
         self._apply_voice_preferences(self.settings)
@@ -223,6 +234,7 @@ class DesktopApplicationSession(QObject):
         self.coordinator.settings_requested.connect(self.open_settings)
         self.coordinator.quit_requested.connect(self.quit_application)
         self.coordinator.mute_changed.connect(self._on_mute_changed)
+        self.coordinator.health_updated.connect(self._on_health_updated)
 
     def start(self) -> None:
         """Show initial windows according to persisted settings."""
@@ -291,6 +303,11 @@ class DesktopApplicationSession(QObject):
             self.settings,
             input_devices=devices,
             tts_voices=voices,
+            active_model=self._controller.active_model,
+            model_lister=self._controller.list_available_models,
+            is_busy_callback=self._is_voice_or_chat_busy,
+            voice_manager=self.voice_manager,
+            owner_auth=self._controller.owner_auth,
             parent=self.main_window,
         )
         dialog.settings_applied.connect(self.apply_companion_settings)
@@ -298,7 +315,30 @@ class DesktopApplicationSession(QObject):
 
     @Slot(object)
     def apply_companion_settings(self, updated: CompanionSettings) -> None:
-        """Persist and live-apply updated companion and voice settings."""
+        """Persist and live-apply updated companion, voice, and local AI model settings."""
+        resolved_model = self._controller.active_model
+        target_model = updated.ai_model
+        if target_model and target_model != resolved_model:
+            if self._is_voice_or_chat_busy():
+                self.main_window.show_error(
+                    "Cannot switch local AI model while chat, automation, or voice is active."
+                )
+                updated = self._copy_settings(
+                    updated,
+                    ai_model=resolved_model,
+                )
+            else:
+                try:
+                    resolved_model = self._controller.set_active_model(
+                        target_model, require_installed=True
+                    )
+                    self.coordinator.notify_model_changed(resolved_model)
+                except NexaError as exc:
+                    self.main_window.show_error(str(exc))
+                    updated = self._copy_settings(updated, ai_model=resolved_model)
+        elif target_model is None:
+            updated = self._copy_settings(updated, ai_model=resolved_model)
+
         self._save_settings(updated)
         self.companion.apply_settings(updated)
         self.quick_chat.set_always_on_top(updated.always_on_top)
@@ -307,6 +347,39 @@ class DesktopApplicationSession(QObject):
         self._app.setQuitOnLastWindowClosed(not tray_minimize)
         self._apply_voice_preferences(updated)
         self.coordinator.notify_mute_changed(not updated.voice_response_enabled)
+
+    @Slot(object)
+    def _on_health_updated(self, status: object) -> None:
+        """Validate persisted startup model off non-blocking health results."""
+        available = bool(getattr(status, "available", False))
+        model_ready = bool(getattr(status, "model_ready", True))
+        if not available or model_ready or self._is_voice_or_chat_busy():
+            return
+        installed = tuple(getattr(status, "available_models", ()) or ())
+        if installed:
+            self.reconcile_startup_model(installed)
+
+    def reconcile_startup_model(self, installed_models: Sequence[str]) -> bool:
+        """Fall back safely when a persisted Ollama model is no longer installed."""
+        current = self._controller.active_model
+        installed = [m for m in installed_models if m]
+        if current in installed or not installed:
+            return False
+        fallback = self._config.ai.model if self._config.ai.model in installed else installed[0]
+        try:
+            chosen = self._controller.set_active_model(
+                fallback,
+                available_models=installed,
+                require_installed=True,
+            )
+        except NexaError:
+            return False
+        self._save_settings(self._copy_settings(ai_model=chosen))
+        self.coordinator.notify_model_changed(chosen)
+        self.main_window.show_error(
+            f"Saved model '{current}' is unavailable in local Ollama; using '{chosen}'."
+        )
+        return True
 
     def _apply_voice_preferences(self, settings: CompanionSettings) -> None:
         self.voice_manager.apply_preferences(
@@ -327,31 +400,35 @@ class DesktopApplicationSession(QObject):
 
     def _copy_settings(
         self,
+        base: CompanionSettings | None = None,
         *,
         companion_visible: bool | None = None,
         position_x: int | None = None,
         position_y: int | None = None,
         voice_response_enabled: bool | None = None,
+        ai_model: str | None = None,
     ) -> CompanionSettings:
+        src = base or self.settings
         return CompanionSettings(
-            character_size=self.settings.character_size,
-            animations_enabled=self.settings.animations_enabled,
-            always_on_top=self.settings.always_on_top,
-            minimize_to_tray=self.settings.minimize_to_tray,
+            character_size=src.character_size,
+            animations_enabled=src.animations_enabled,
+            always_on_top=src.always_on_top,
+            minimize_to_tray=src.minimize_to_tray,
             companion_visible=(
-                self.settings.companion_visible if companion_visible is None else companion_visible
+                src.companion_visible if companion_visible is None else companion_visible
             ),
-            position_x=self.settings.position_x if position_x is None else position_x,
-            position_y=self.settings.position_y if position_y is None else position_y,
+            position_x=src.position_x if position_x is None else position_x,
+            position_y=src.position_y if position_y is None else position_y,
             voice_response_enabled=(
-                self.settings.voice_response_enabled
+                src.voice_response_enabled
                 if voice_response_enabled is None
                 else voice_response_enabled
             ),
-            stt_model=self.settings.stt_model,
-            tts_voice=self.settings.tts_voice,
-            speech_speed=self.settings.speech_speed,
-            input_device_index=self.settings.input_device_index,
+            stt_model=src.stt_model,
+            tts_voice=src.tts_voice,
+            speech_speed=src.speech_speed,
+            input_device_index=src.input_device_index,
+            ai_model=src.ai_model if ai_model is None else ai_model,
         )
 
     def _save_settings(self, updated: CompanionSettings) -> None:

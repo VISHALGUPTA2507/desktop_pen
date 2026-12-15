@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
+from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QThread, Slot
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -27,7 +34,9 @@ from nexa.ai.base import AIHealthStatus
 from nexa.core.chat_controller import ChatController
 from nexa.core.exceptions import NexaError
 from nexa.storage.models import ConversationRecord
+from nexa.ui.activity_panel import ActivityPanel
 from nexa.ui.automation_turn import AutomationTurnHelper
+from nexa.ui.document_summary_panel import DocumentSummaryPanel
 from nexa.ui.phase5_panels import MemoryPanel, RemindersPanel, TasksPanel
 from nexa.ui.voice_controls import VoiceBridge, VoiceRecordingBanner
 from nexa.ui.widgets import ChatInputEdit, ChatTranscriptWidget
@@ -36,6 +45,7 @@ from nexa.ui.workers import ChatStreamWorker, HealthCheckWorker
 if TYPE_CHECKING:
     from nexa.memory.service import MemoryService
     from nexa.reminders.service import ReminderService
+    from nexa.storage.repositories import AuditLogRepository
     from nexa.tasks.service import TaskService
     from nexa.ui.companion.coordinator import CompanionCoordinator
     from nexa.voice.manager import VoiceManager
@@ -55,8 +65,12 @@ class MainWindow(QMainWindow):
         memory_service: MemoryService | None = None,
         task_service: TaskService | None = None,
         reminder_service: ReminderService | None = None,
+        audit_repository: AuditLogRepository | None = None,
         minimize_to_tray: bool = False,
         auto_check_health: bool = True,
+        rename_callback: Callable[[str], str | None] | None = None,
+        export_path_callback: Callable[[str], str | None] | None = None,
+        doc_browse_callback: Callable[[], str | None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -71,9 +85,18 @@ class MainWindow(QMainWindow):
         self._reminder_service = reminder_service or (
             auto_coord.reminder_service if auto_coord is not None else None
         )
+        self._audit_repository = audit_repository or (
+            auto_coord.audit_repository if auto_coord is not None else None
+        )
+        self._auto_check_health = auto_check_health
+        self._rename_callback = rename_callback
+        self._export_path_callback = export_path_callback
+        self._doc_browse_callback = doc_browse_callback
         self.memory_panel: MemoryPanel | None = None
         self.tasks_panel: TasksPanel | None = None
         self.reminders_panel: RemindersPanel | None = None
+        self.documents_panel: DocumentSummaryPanel | None = None
+        self.activity_panel: ActivityPanel | None = None
         self._nav_buttons: dict[str, QPushButton] = {}
         self._voice_bridge: VoiceBridge | None = (
             VoiceBridge(voice_manager, coordinator=coordinator, parent=self)
@@ -87,6 +110,7 @@ class MainWindow(QMainWindow):
         self._suppress_self_sync = False
         self._pending_input_source = "text"
         self._cancel_event: threading.Event | None = None
+        self._shortcuts: list[QShortcut] = []
         self._chat_thread: QThread | None = None
         self._chat_worker: ChatStreamWorker | None = None
         self._health_thread: QThread | None = None
@@ -103,6 +127,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(780, 540)
 
         self._build_ui()
+        self._setup_shortcuts()
         self._connect_coordinator()
         self._connect_voice_bridge()
         self._connect_turn_helper()
@@ -123,6 +148,8 @@ class MainWindow(QMainWindow):
         self._coordinator.mute_changed.connect(self._sync_mute_button)
         self._coordinator.reminder_triggered.connect(self._on_reminder_triggered)
         self._coordinator.phase5_data_changed.connect(self._on_phase5_data_changed)
+        self._coordinator.audit_data_changed.connect(self._on_audit_data_changed)
+        self._coordinator.model_changed.connect(self._on_model_changed)
 
     def _connect_voice_bridge(self) -> None:
         if self._voice_bridge is None:
@@ -142,6 +169,8 @@ class MainWindow(QMainWindow):
         self._turn_helper.turn_cancelled.connect(self._on_automation_cancelled)
         self._turn_helper.turn_failed.connect(self._on_stream_failed)
         self._turn_helper.status_changed.connect(self.loading_label.setText)
+        if self._coordinator is None:
+            self._turn_helper.audit_data_changed.connect(self._on_audit_data_changed)
 
     def _build_ui(self) -> None:
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
@@ -174,11 +203,27 @@ class MainWindow(QMainWindow):
 
         self.new_chat_button = QPushButton("+ New Chat", panel)
         self.new_chat_button.setObjectName("PrimaryButton")
+        self.new_chat_button.setToolTip("Start a new conversation (Ctrl+N)")
         self.new_chat_button.clicked.connect(self.on_new_chat_clicked)
+
+        self.conversation_search_input = QLineEdit(panel)
+        self.conversation_search_input.setPlaceholderText("Search chats... (Ctrl+F)")
+        self.conversation_search_input.setToolTip("Search saved conversations (Ctrl+F)")
+        self.conversation_search_input.setClearButtonEnabled(True)
+        self.conversation_search_input.textChanged.connect(self._on_conversation_search_changed)
 
         self.conversation_list = QListWidget(panel)
         self.conversation_list.setObjectName("ConversationList")
         self.conversation_list.currentItemChanged.connect(self._on_conversation_selected)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(6)
+        self.rename_chat_button = QPushButton("Rename", panel)
+        self.rename_chat_button.clicked.connect(self.on_rename_chat_clicked)
+        self.export_chat_button = QPushButton("Export", panel)
+        self.export_chat_button.clicked.connect(self.on_export_chat_clicked)
+        action_row.addWidget(self.rename_chat_button)
+        action_row.addWidget(self.export_chat_button)
 
         self.delete_chat_button = QPushButton("Delete Selected Chat", panel)
         self.delete_chat_button.setObjectName("DangerButton")
@@ -191,7 +236,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(subtitle)
         layout.addSpacing(4)
         layout.addWidget(self.new_chat_button)
+        layout.addWidget(self.conversation_search_input)
         layout.addWidget(self.conversation_list, stretch=1)
+        layout.addLayout(action_row)
         layout.addWidget(self.delete_chat_button)
         layout.addWidget(self.model_badge)
         return panel
@@ -286,6 +333,7 @@ class MainWindow(QMainWindow):
         self.send_button = QPushButton("Send", composer)
         self.send_button.setObjectName("PrimaryButton")
         self.send_button.setMinimumHeight(42)
+        self.send_button.setToolTip("Send message (Enter or Ctrl+Enter; Escape to cancel)")
         self.send_button.clicked.connect(self.on_send_or_stop_clicked)
 
         input_row.addWidget(self.input_edit, stretch=1)
@@ -337,9 +385,14 @@ class MainWindow(QMainWindow):
         self.workspace_stack = QStackedWidget(pane)
         self.workspace_stack.addWidget(chat_view)
 
-        has_panels = any(
+        has_panels = self._controller.automation_coordinator is not None or any(
             svc is not None
-            for svc in (self._memory_service, self._task_service, self._reminder_service)
+            for svc in (
+                self._memory_service,
+                self._task_service,
+                self._reminder_service,
+                self._audit_repository,
+            )
         )
         if has_panels:
             nav_bar = QFrame(pane)
@@ -368,6 +421,25 @@ class MainWindow(QMainWindow):
                 rem_idx = self.workspace_stack.addWidget(self.reminders_panel)
                 self._add_nav_button(nav_layout, nav_bar, "reminders", "Reminders", rem_idx)
 
+            if self._controller.automation_coordinator is not None:
+                self.documents_panel = DocumentSummaryPanel(
+                    self._controller.automation_coordinator,
+                    browse_callback=self._doc_browse_callback,
+                    parent=pane,
+                )
+                self.documents_panel.audit_data_changed.connect(self._on_audit_data_changed)
+                doc_idx = self.workspace_stack.addWidget(self.documents_panel)
+                self._add_nav_button(nav_layout, nav_bar, "documents", "Documents", doc_idx)
+
+            if self._audit_repository is not None:
+                self.activity_panel = ActivityPanel(
+                    self._audit_repository,
+                    auto_load=self._auto_check_health,
+                    parent=pane,
+                )
+                act_idx = self.workspace_stack.addWidget(self.activity_panel)
+                self._add_nav_button(nav_layout, nav_bar, "activity", "Activity", act_idx)
+
             if self.tasks_panel is not None and self.reminders_panel is not None:
                 self.tasks_panel.tasks_changed.connect(self.reminders_panel.refresh)
 
@@ -388,9 +460,79 @@ class MainWindow(QMainWindow):
     ) -> None:
         btn = QPushButton(label, parent)
         btn.setObjectName("NavTabButton")
+        shortcut_hints = {
+            "memory": "Memory view (Ctrl+Shift+M)",
+            "tasks": "Tasks view (Ctrl+Shift+T)",
+            "reminders": "Reminders view (Ctrl+Shift+R)",
+            "activity": "Activity log view (Ctrl+Shift+A)",
+        }
+        if key in shortcut_hints:
+            btn.setToolTip(shortcut_hints[key])
         btn.clicked.connect(lambda _=False, idx=stack_index, k=key: self.switch_view(idx, k))
         nav_layout.addWidget(btn)
         self._nav_buttons[key] = btn
+
+    def _register_shortcut(
+        self,
+        key_sequence: str,
+        callback: Callable[[], None],
+    ) -> QShortcut:
+        shortcut = QShortcut(QKeySequence(key_sequence), self)
+        shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+
+        def _guarded() -> None:
+            if QApplication.activeModalWidget() is not None:
+                return
+            callback()
+
+        shortcut.activated.connect(_guarded)
+        self._shortcuts.append(shortcut)
+        return shortcut
+
+    def _setup_shortcuts(self) -> None:
+        """Bind safe application keyboard shortcuts guarded against active modal dialogs."""
+        self._register_shortcut("Ctrl+N", self._shortcut_new_chat)
+        self._register_shortcut("Ctrl+F", self._shortcut_focus_search)
+        self._register_shortcut("Escape", self.handle_escape_shortcut)
+        self._register_shortcut("Ctrl+Shift+M", lambda: self._switch_to_tab("memory"))
+        self._register_shortcut("Ctrl+Shift+T", lambda: self._switch_to_tab("tasks"))
+        self._register_shortcut("Ctrl+Shift+A", lambda: self._switch_to_tab("activity"))
+        self._register_shortcut("Ctrl+Shift+R", lambda: self._switch_to_tab("reminders"))
+
+    def _switch_to_tab(self, key: str) -> None:
+        btn = self._nav_buttons.get(key)
+        if btn is not None and btn.isEnabled():
+            btn.click()
+
+    @Slot()
+    def _shortcut_new_chat(self) -> None:
+        self._switch_to_tab("chat")
+        if not self._is_streaming and self.new_chat_button.isEnabled():
+            self.on_new_chat_clicked()
+            self.input_edit.setFocus()
+
+    @Slot()
+    def _shortcut_focus_search(self) -> None:
+        if self.conversation_search_input.isEnabled():
+            self.conversation_search_input.setFocus()
+            self.conversation_search_input.selectAll()
+
+    @Slot()
+    def handle_escape_shortcut(self) -> None:
+        """Cancel active response, voice, or summarization cleanly without exiting NEXA."""
+        if QApplication.activeModalWidget() is not None:
+            return
+        if self._voice_bridge is not None and self._voice_bridge.is_recording:
+            self._voice_bridge.cancel_recording()
+            return
+        if self._is_streaming or self._cancel_event is not None or self._turn_helper.is_running:
+            self.cancel_active_stream()
+            return
+        if self.documents_panel is not None and self.documents_panel.is_busy:
+            self.documents_panel.cancel_summarization()
+            return
+        if self._voice_bridge is not None and self._voice_bridge.is_speaking:
+            self._voice_bridge.stop_speaking()
 
     def _set_active_nav(self, active_key: str) -> None:
         for key, btn in self._nav_buttons.items():
@@ -415,6 +557,16 @@ class MainWindow(QMainWindow):
             self.tasks_panel.refresh()
         if domain in {"reminders", "tasks", "all"} and self.reminders_panel is not None:
             self.reminders_panel.refresh()
+
+    @Slot()
+    def _on_audit_data_changed(self) -> None:
+        if self.activity_panel is not None:
+            self.activity_panel.refresh()
+
+    @Slot(str)
+    def _on_model_changed(self, model_name: str) -> None:
+        self.model_badge.setText(f"Model: {model_name}")
+        self.refresh_health()
 
     def _load_initial_state(self) -> None:
         conversations = self._controller.list_conversations()
@@ -616,10 +768,118 @@ class MainWindow(QMainWindow):
         self.hide_error()
         try:
             conv = self._controller.create_conversation("New Chat")
+            if self.conversation_search_input.text().strip():
+                self.conversation_search_input.blockSignals(True)
+                self.conversation_search_input.clear()
+                self.conversation_search_input.blockSignals(False)
             conversations = self._controller.list_conversations()
             self._populate_conversation_list(conversations, select_id=conv.id)
         except NexaError as exc:
             self.show_error(str(exc))
+
+    @Slot(str)
+    def _on_conversation_search_changed(self, query_text: str) -> None:
+        if self._is_streaming:
+            return
+        self.hide_error()
+        try:
+            matches = self._controller.search_conversations(query_text)
+        except NexaError as exc:
+            self.show_error(str(exc))
+            return
+
+        self.conversation_list.blockSignals(True)
+        self.conversation_list.clear()
+        selected_row = -1
+        for index, conv in enumerate(matches):
+            item = QListWidgetItem(conv.title)
+            item.setData(Qt.ItemDataRole.UserRole, conv.id)
+            self.conversation_list.addItem(item)
+            if conv.id == self._current_conversation_id:
+                selected_row = index
+        if selected_row >= 0:
+            self.conversation_list.setCurrentRow(selected_row)
+        self.conversation_list.blockSignals(False)
+
+    @Slot()
+    def on_rename_chat_clicked(self) -> None:
+        """Rename the active conversation after sanitizing and bounding title length."""
+        if self._is_streaming or self._current_conversation_id is None:
+            return
+        self.hide_error()
+        current_title = self.chat_title_label.text()
+        if self._rename_callback is not None:
+            new_title = self._rename_callback(current_title)
+        else:
+            text, accepted = QInputDialog.getText(
+                self,
+                "Rename Conversation",
+                "Enter a conversation title (max 120 characters):",
+                text=current_title,
+            )
+            new_title = text if accepted else None
+        if new_title is None:
+            return
+        try:
+            updated = self._controller.rename_conversation(self._current_conversation_id, new_title)
+        except NexaError as exc:
+            self.show_error(str(exc))
+            return
+        self._sync_sidebar_title(updated)
+
+    @Slot()
+    def on_export_chat_clicked(self) -> None:
+        """Validate, confirm (Level 2), and export active conversation to .md or .txt."""
+        if self._is_streaming or (self._coordinator is not None and self._coordinator.is_busy):
+            return
+        if self._current_conversation_id is None:
+            return
+        self.hide_error()
+        conv_id = self._current_conversation_id
+
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", self.chat_title_label.text()).strip("_") or "chat"
+        default_dir = Path.home() / "Documents"
+        if not default_dir.exists():
+            default_dir = Path.home()
+        default_file = str((default_dir / f"{slug[:48]}.md").resolve())
+
+        if self._export_path_callback is not None:
+            chosen_path = self._export_path_callback(default_file)
+        else:
+            selected_path, _selected_filter = QFileDialog.getSaveFileName(
+                self,
+                "Export Conversation (.md or .txt)",
+                default_file,
+                "Markdown (*.md);;Plain Text (*.txt)",
+                options=QFileDialog.Option.DontConfirmOverwrite,
+            )
+            chosen_path = selected_path or None
+        if not chosen_path:
+            return
+
+        route_result = self._controller.validate_automation_action(
+            "export_chat",
+            {"path": chosen_path, "conversation_id": conv_id},
+            source="ui",
+        )
+        if route_result.kind.value != "action" or route_result.request is None:
+            self.show_error(
+                route_result.error or route_result.message or "Export destination rejected."
+            )
+            return
+
+        if self._coordinator is not None and not self._coordinator.begin_stream(conv_id):
+            self.show_error("NEXA is currently busy.")
+            return
+
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+        self._set_streaming_ui(True)
+        self._turn_helper.start_validated_action(
+            conv_id,
+            route_result,
+            cancel_event=cancel_event,
+        )
 
     @Slot()
     def on_delete_chat_clicked(self) -> None:
@@ -709,7 +969,7 @@ class MainWindow(QMainWindow):
         self.transcript.finalize_stream()
         self._set_streaming_ui(False)
         self._cancel_event = None
-        if self._voice_bridge is not None:
+        if self._voice_bridge is not None and not self._turn_helper.last_reply_suppress_tts:
             self._voice_bridge.speak_text(message_text)
         if self._coordinator is not None:
             self._suppress_self_sync = True
@@ -778,6 +1038,9 @@ class MainWindow(QMainWindow):
     def _set_streaming_ui(self, active: bool) -> None:
         self._is_streaming = active
         self.new_chat_button.setEnabled(not active)
+        self.conversation_search_input.setEnabled(not active)
+        self.rename_chat_button.setEnabled(not active)
+        self.export_chat_button.setEnabled(not active)
         self.delete_chat_button.setEnabled(not active)
         self.conversation_list.setEnabled(not active)
         self.input_edit.setEnabled(not active)
@@ -892,6 +1155,10 @@ class MainWindow(QMainWindow):
         self._force_quit = True
         self.cancel_active_stream()
         self._turn_helper.shutdown()
+        if self.documents_panel is not None:
+            self.documents_panel.shutdown()
+        if self.activity_panel is not None:
+            self.activity_panel.shutdown()
         if self._voice_bridge is not None:
             self._voice_bridge.shutdown()
         for thread in (self._chat_thread, self._health_thread):

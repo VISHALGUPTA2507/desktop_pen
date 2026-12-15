@@ -15,8 +15,10 @@ from nexa.automation.intent_router import IntentKind, IntentRouteResult
 from nexa.automation.models import ActionRequest, ActionResult, ActionTier, ExecutionStatus
 from nexa.core.chat_controller import ChatController
 from nexa.core.exceptions import AutomationError
+from nexa.security.owner_auth import OwnerAuthManager, is_protected_query
 from nexa.ui.automation_dialog import AutomationConfirmationDialog
 from nexa.ui.companion.coordinator import CompanionCoordinator
+from nexa.ui.owner_passcode_dialog import OwnerPasscodeDialog
 from nexa.ui.workers import AutomationExecuteWorker, IntentRouteWorker
 
 logger = logging.getLogger(__name__)
@@ -85,6 +87,7 @@ class AutomationTurnHelper(QObject):
     turn_cancelled = Signal(int)
     turn_failed = Signal(int, str)
     status_changed = Signal(str)
+    audit_data_changed = Signal()
 
     def __init__(
         self,
@@ -93,6 +96,7 @@ class AutomationTurnHelper(QObject):
         *,
         parent_widget: QWidget | None = None,
         confirm_callback: Callable[[ActionRequest, ActionTier], bool] | None = None,
+        passcode_callback: Callable[[OwnerAuthManager, str], bool] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -100,11 +104,16 @@ class AutomationTurnHelper(QObject):
         self._coordinator = coordinator
         self._parent_widget = parent_widget
         self._confirm_callback = confirm_callback
+        self._passcode_callback = passcode_callback
+        self._last_user_text = ""
+        self._pending_auth_retry_action_id: str | None = None
+        self._last_reply_suppress_tts = False
 
         self._route_thread: QThread | None = None
         self._route_worker: IntentRouteWorker | None = None
         self._exec_thread: QThread | None = None
         self._exec_worker: AutomationExecuteWorker | None = None
+        self._retiring_threads: list[QThread] = []
         self._cancel_event: threading.Event | None = None
         self._shut_down = False
 
@@ -119,6 +128,20 @@ class AutomationTurnHelper(QObject):
         """Return True while either intent routing or action execution is active."""
         return self._route_thread is not None or self._exec_thread is not None
 
+    @property
+    def last_reply_suppress_tts(self) -> bool:
+        """Return True when the latest automation reply contains protected data (no TTS)."""
+        return self._last_reply_suppress_tts
+
+    def _ask_owner_passcode(self, owner_auth: OwnerAuthManager, reason: str) -> bool:
+        if self._passcode_callback is not None:
+            return bool(self._passcode_callback(owner_auth, reason))
+        return OwnerPasscodeDialog.prompt_verify(
+            owner_auth,
+            reason=reason,
+            parent=self._parent_widget,
+        )
+
     def start_turn(
         self,
         conversation_id: int,
@@ -130,6 +153,9 @@ class AutomationTurnHelper(QObject):
         """Start off-thread intent classification for a user message."""
         if self._shut_down:
             return
+        self._last_user_text = user_text
+        self._pending_auth_retry_action_id = None
+        self._last_reply_suppress_tts = is_protected_query(user_text)
         self._cancel_event = cancel_event
         self.status_changed.emit("Analyzing request...")
 
@@ -149,12 +175,25 @@ class AutomationTurnHelper(QObject):
         worker.failed.connect(self._on_route_failed)
         worker.finished.connect(thread.quit)
         worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(lambda t=thread: self._clear_route_thread(t))
+        thread.finished.connect(self._on_route_thread_finished)
         thread.finished.connect(thread.deleteLater)
 
         self._route_thread = thread
         self._route_worker = worker
         thread.start()
+
+    def start_validated_action(
+        self,
+        conversation_id: int,
+        route_result: IntentRouteResult,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        """Execute an already-validated action through Level 2 confirmation and worker."""
+        if self._shut_down:
+            return
+        self._cancel_event = cancel_event or threading.Event()
+        self._on_routed(conversation_id, route_result)
 
     @Slot(int, object)
     def _on_routed(self, conversation_id: int, result: IntentRouteResult) -> None:
@@ -168,6 +207,36 @@ class AutomationTurnHelper(QObject):
             self._coordinator.notify_intent_route(result)
 
         if result.kind == IntentKind.CHAT:
+            blocked, auth_msg = self._controller.check_protected_chat_access(self._last_user_text)
+            if blocked:
+                owner_auth = self._controller.owner_auth
+                self._last_reply_suppress_tts = True
+                if owner_auth is not None and owner_auth.is_configured:
+                    ok = self._ask_owner_passcode(
+                        owner_auth,
+                        "Owner verification required before discussing or checking protected data.",
+                    )
+                    self._controller.record_owner_auth_event(
+                        verified=ok,
+                        detail="Owner passcode verification failed or cancelled.",
+                    )
+                    if self._coordinator is not None:
+                        self._coordinator.notify_audit_data_changed()
+                    else:
+                        self.audit_data_changed.emit()
+                    if not ok:
+                        refusal = (
+                            "Owner authorization failed or cancelled; "
+                            "protected information remains locked."
+                        )
+                        self._controller.save_assistant_message(conversation_id, refusal)
+                        self.assistant_reply_ready.emit(conversation_id, refusal, True)
+                        return
+                else:
+                    msg = auth_msg or "Owner authorization required."
+                    self._controller.save_assistant_message(conversation_id, msg)
+                    self.assistant_reply_ready.emit(conversation_id, msg, True)
+                    return
             self.chat_fallback_requested.emit(conversation_id)
             return
 
@@ -190,6 +259,10 @@ class AutomationTurnHelper(QObject):
             if not self._ask_confirmation(request, tier):
                 denied = self._controller.record_denied_action(request)
                 self._controller.save_assistant_message(conversation_id, denied.message)
+                if self._coordinator is not None:
+                    self._coordinator.notify_audit_data_changed()
+                else:
+                    self.audit_data_changed.emit()
                 self.assistant_reply_ready.emit(conversation_id, denied.message, False)
                 return
             user_confirmed = True
@@ -229,7 +302,7 @@ class AutomationTurnHelper(QObject):
         worker.failed.connect(self._on_exec_failed)
         worker.finished.connect(thread.quit)
         worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(lambda t=thread: self._clear_exec_thread(t))
+        thread.finished.connect(self._on_exec_thread_finished)
         thread.finished.connect(thread.deleteLater)
 
         self._exec_thread = thread
@@ -241,16 +314,70 @@ class AutomationTurnHelper(QObject):
         if self._shut_down:
             return
         if result.execution_status == ExecutionStatus.CANCELLED:
+            if self._coordinator is not None:
+                self._coordinator.notify_audit_data_changed()
+            else:
+                self.audit_data_changed.emit()
             self.turn_cancelled.emit(conversation_id)
             return
 
+        if (
+            isinstance(result.data, dict)
+            and result.data.get("owner_auth_required")
+            and self._exec_worker is not None
+        ):
+            owner_auth = self._controller.owner_auth
+            req = self._exec_worker._request
+            was_confirmed = self._exec_worker._user_confirmed
+            if (
+                owner_auth is not None
+                and owner_auth.is_configured
+                and self._pending_auth_retry_action_id != req.action_id
+            ):
+                self._pending_auth_retry_action_id = req.action_id
+                verified = self._ask_owner_passcode(
+                    owner_auth,
+                    "Owner verification is required before opening or reading protected data.",
+                )
+                self._controller.record_owner_auth_event(
+                    verified=verified,
+                    detail="Owner passcode verification failed or cancelled.",
+                )
+                if self._coordinator is not None:
+                    self._coordinator.notify_audit_data_changed()
+                else:
+                    self.audit_data_changed.emit()
+                if verified and owner_auth.is_authorized():
+                    old_thread = self._exec_thread
+                    if old_thread is not None:
+                        try:
+                            if old_thread.isRunning():
+                                old_thread.quit()
+                                old_thread.wait(1000)
+                            if old_thread.isRunning():
+                                self._retiring_threads.append(old_thread)
+                                old_thread.finished.connect(self._on_retiring_thread_finished)
+                        except RuntimeError:
+                            pass
+                        if self._exec_thread is old_thread:
+                            self._exec_thread = None
+                            self._exec_worker = None
+                    self._start_execute_worker(conversation_id, req, was_confirmed)
+                    return
+
+        self._last_reply_suppress_tts = bool(
+            isinstance(result.data, dict) and result.data.get("contains_protected_data")
+        ) or is_protected_query(self._last_user_text)
         self._controller.save_assistant_message(conversation_id, result.message)
         if self._coordinator is not None:
             domain = result.data.get("phase5_domain") if isinstance(result.data, dict) else None
             if isinstance(domain, str) and domain:
                 self._coordinator.notify_phase5_data_changed(domain)
+            self._coordinator.notify_audit_data_changed()
             if result.execution_status in {ExecutionStatus.CLARIFY, ExecutionStatus.DUPLICATE}:
                 self._coordinator.clarification_requested.emit(result.message)
+        else:
+            self.audit_data_changed.emit()
         is_error = result.execution_status in {
             ExecutionStatus.FAILED,
             ExecutionStatus.REJECTED,
@@ -269,10 +396,18 @@ class AutomationTurnHelper(QObject):
             self.turn_failed.emit(conversation_id, message)
 
     @Slot()
+    def _on_route_thread_finished(self) -> None:
+        self._clear_route_thread(self.sender() if isinstance(self.sender(), QThread) else None)
+
+    @Slot()
     def _clear_route_thread(self, finished_thread: QThread | None = None) -> None:
         if finished_thread is None or self._route_thread is finished_thread:
             self._route_thread = None
             self._route_worker = None
+
+    @Slot()
+    def _on_exec_thread_finished(self) -> None:
+        self._clear_exec_thread(self.sender() if isinstance(self.sender(), QThread) else None)
 
     @Slot()
     def _clear_exec_thread(self, finished_thread: QThread | None = None) -> None:
@@ -280,12 +415,22 @@ class AutomationTurnHelper(QObject):
             self._exec_thread = None
             self._exec_worker = None
 
+    @Slot()
+    def _on_retiring_thread_finished(self) -> None:
+        sender = self.sender()
+        if isinstance(sender, QThread):
+            self._drop_retiring_thread(sender)
+
+    def _drop_retiring_thread(self, finished_thread: QThread) -> None:
+        if finished_thread in self._retiring_threads:
+            self._retiring_threads.remove(finished_thread)
+
     def shutdown(self) -> None:
         """Stop active routing/execution threads cleanly on window close."""
         self._shut_down = True
         if self._cancel_event is not None:
             self._cancel_event.set()
-        for thread in (self._route_thread, self._exec_thread):
+        for thread in (self._route_thread, self._exec_thread, *list(self._retiring_threads)):
             if thread is not None:
                 try:
                     if thread.isRunning():
@@ -293,3 +438,8 @@ class AutomationTurnHelper(QObject):
                         thread.wait(3000)
                 except RuntimeError:
                     pass
+        self._route_thread = None
+        self._route_worker = None
+        self._exec_thread = None
+        self._exec_worker = None
+        self._retiring_threads.clear()
