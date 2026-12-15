@@ -1,0 +1,363 @@
+/* NEXA Phase 1 Windows Desktop Theme */
+
+QMainWindow, QWidget {
+    background-color: #0f172a;
+    color: #e2e8f0;
+    font-family: "Segoe UI", "Inter", sans-serif;
+    font-size: 13px;
+}
+
+#SidebarPanel {
+    background-color: #111c33;
+    border-right: 1px solid #1e293b;
+}
+
+#BrandTitle {
+    color: #f8fafc;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+}
+
+#BrandSubtitle {
+    color: #94a3b8;
+    font-size: 11px;
+}
+
+#ModelBadge {
+    background-color: #1e293b;
+    color: #38bdf8;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QPushButton {
+    background-color: #1e293b;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-weight: 600;
+}
+
+QPushButton:hover {
+    background-color: #273549;
+    border-color: #475569;
+}
+
+QPushButton:disabled {
+    background-color: #162033;
+    color: #64748b;
+    border-color: #1e293b;
+}
+
+QPushButton#PrimaryButton {
+    background-color: #0284c7;
+    color: #ffffff;
+    border: 1px solid #0ea5e9;
+}
+
+QPushButton#PrimaryButton:hover {
+    background-color: #0369a1;
+}
+
+QPushButton#DangerButton {
+    background-color: #3f1d2b;
+    color: #fda4af;
+    border: 1px solid #7f1d1d;
+}
+
+QPushButton#DangerButton:hover {
+    background-color: #5b2135;
+}
+
+QListWidget#ConversationList {
+    background-color: transparent;
+    border: none;
+    outline: none;
+}
+
+QListWidget#ConversationList::item {
+    background-color: transparent;
+    color: #cbd5e1;
+    border-radius: 8px;
+    padding: 9px 10px;
+    margin: 2px 0px;
+}
+
+QListWidget#ConversationList::item:hover {
+    background-color: #1e293b;
+}
+
+QListWidget#ConversationList::item:selected {
+    background-color: #1d4ed8;
+    color: #ffffff;
+}
+
+#HeaderBar {
+    background-color: #0f172a;
+    border-bottom: 1px solid #1e293b;
+}
+
+#ChatTitleLabel {
+    color: #f8fafc;
+    font-size: 15px;
+    font-weight: 600;
+}
+
+#StatusPill {
+    background-color: #1e293b;
+    color: #cbd5e1;
+    border: 1px solid #334155;
+    border-radius: 11px;
+    padding: 4px 10px;
+    font-size: 12px;
+}
+
+#StatusPill[status="ready"] {
+    background-color: #064e3b;
+    color: #6ee7b7;
+    border-color: #059669;
+}
+
+#StatusPill[status="warning"] {
+    background-color: #451a03;
+    color: #fcd34d;
+    border-color: #d97706;
+}
+
+#StatusPill[status="offline"] {
+    background-color: #450a0a;
+    color: #fca5a5;
+    border-color: #dc2626;
+}
+
+#ErrorBanner {
+    background-color: #450a0a;
+    border: 1px solid #b91c1c;
+    border-radius: 8px;
+    padding: 8px 12px;
+}
+
+#ErrorBannerLabel {
+    color: #fecaca;
+    background-color: transparent;
+}
+
+#ReminderBanner {
+    background-color: #082f49;
+    border: 1px solid #0284c7;
+    border-radius: 8px;
+    padding: 8px 12px;
+}
+
+#ReminderBannerLabel {
+    color: #e0f2fe;
+    background-color: transparent;
+}
+
+QScrollArea#ChatScrollArea {
+    background-color: #0f172a;
+    border: none;
+}
+
+#ChatTranscriptContainer {
+    background-color: #0f172a;
+}
+
+#UserBubble {
+    background-color: #1d4ed8;
+    border: 1px solid #2563eb;
+    border-radius: 12px;
+}
+
+#AssistantBubble {
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 12px;
+}
+
+#BubbleRoleLabel {
+    color: #93c5fd;
+    font-size: 11px;
+    font-weight: 700;
+    background-color: transparent;
+}
+
+#BubbleBodyLabel {
+    color: #f1f5f9;
+    font-size: 13px;
+    background-color: transparent;
+}
+
+#EmptyStateLabel {
+    color: #64748b;
+    font-size: 14px;
+    padding: 24px;
+}
+
+#ComposerFrame {
+    background-color: #111c33;
+    border-top: 1px solid #1e293b;
+}
+
+QPlainTextEdit#ChatInput {
+    background-color: #1e293b;
+    color: #f8fafc;
+    border: 1px solid #334155;
+    border-radius: 10px;
+    padding: 8px 10px;
+    selection-background-color: #2563eb;
+}
+
+QPlainTextEdit#ChatInput:focus {
+    border-color: #38bdf8;
+}
+
+#LoadingLabel {
+    color: #38bdf8;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QProgressBar#LoadingProgress {
+    background-color: #1e293b;
+    border: none;
+    border-radius: 2px;
+    max-height: 4px;
+}
+
+QProgressBar#LoadingProgress::chunk {
+    background-color: #38bdf8;
+    border-radius: 2px;
+}
+
+#QuickChatPopup {
+    background-color: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 12px;
+}
+
+#QuickChatHeader {
+    background-color: #111c33;
+    border-bottom: 1px solid #1e293b;
+    border-top-left-radius: 12px;
+    border-top-right-radius: 12px;
+}
+
+QDialog#CompanionSettingsDialog {
+    background-color: #0f172a;
+    color: #e2e8f0;
+}
+
+QCheckBox {
+    color: #e2e8f0;
+    spacing: 8px;
+}
+
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid #475569;
+    background-color: #1e293b;
+}
+
+QCheckBox::indicator:checked {
+    background-color: #0284c7;
+    border-color: #38bdf8;
+}
+
+QSlider::groove:horizontal {
+    height: 6px;
+    background-color: #1e293b;
+    border-radius: 3px;
+}
+
+QSlider::handle:horizontal {
+    width: 16px;
+    height: 16px;
+    margin: -5px 0;
+    border-radius: 8px;
+    background-color: #38bdf8;
+}
+
+#RecordingBanner {
+    background-color: #3b0d16;
+    border: 1px solid #e11d48;
+    border-radius: 8px;
+    margin: 4px 12px;
+}
+
+#RecordingLabel {
+    color: #fecdd3;
+    font-weight: 700;
+    font-size: 12px;
+    background-color: transparent;
+}
+
+QProgressBar#VoiceLevelBar {
+    background-color: #1e293b;
+    border: none;
+    border-radius: 4px;
+}
+
+QProgressBar#VoiceLevelBar::chunk {
+    background-color: #fb7185;
+    border-radius: 4px;
+}
+
+#PanelCard {
+    background-color: #111c33;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+}
+
+QLineEdit, QComboBox {
+    background-color: #1e293b;
+    color: #f8fafc;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 6px 10px;
+}
+
+QLineEdit:focus, QComboBox:focus {
+    border-color: #38bdf8;
+}
+
+QListWidget#Phase5List {
+    background-color: #111c33;
+    color: #e2e8f0;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    padding: 4px;
+}
+
+QListWidget#Phase5List::item {
+    padding: 8px 10px;
+    border-radius: 6px;
+}
+
+QListWidget#Phase5List::item:selected {
+    background-color: #1d4ed8;
+    color: #ffffff;
+}
+
+QPushButton#NavTabButton[active="true"] {
+    background-color: #0284c7;
+    color: #ffffff;
+    border-color: #38bdf8;
+}
+
+QPushButton#MicActiveButton {
+    background-color: #be123c;
+    color: #ffffff;
+    border: 1px solid #fb7185;
+}
+
+QPushButton#MicActiveButton:hover {
+    background-color: #9f1239;
+}

@@ -1,0 +1,61 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Testing & linting
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local NEXA runtime data & logs
+data/
+logs/
+screenshots/
+tmp/
+temp/
+*.log
+*.tmp
+*.bak
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+companion.ini
+
+# Secrets & local credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.secrets
+*credentials*.json
+
+# Large AI models & audio artifacts
+models/
+*.onnx
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.gguf
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.pcm
+
+# IDE / OS
+.vscode/
+.DS_Store
+Thumbs.db
